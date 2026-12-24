@@ -1,0 +1,10 @@
+# Dependencies and generated backend output
+backend/node_modules/
+backend/dist/
+backend/coverage/
+
+# Local runtime configuration and editor/OS files
+backend/.env
+backups/
+.DS_Store
+*.log
