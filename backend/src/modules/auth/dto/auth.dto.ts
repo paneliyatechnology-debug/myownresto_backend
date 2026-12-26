@@ -1,6 +1,7 @@
+import { Transform } from 'class-transformer';
 import {menuKeys} from '../constants/feature-access';
 import {
-  IsBoolean, IsInt,
+  IsBoolean, IsInt, IsEmail, MaxLength,
   IsEnum,
   IsIn,
   ValidateIf,
@@ -16,6 +17,12 @@ import { PermissionKey, RoleName } from '../constants/permissions.constant';
 const OUTLET_TYPES = ['dine_in', 'qsr', 'cafe', 'cloud_kitchen', 'food_truck', 'shop', 'bakery', 'other'];
 
 export class SignupDto {
+  @Transform(({ value }) => typeof value === 'string' ? value.trim().toLowerCase() || null : value)
+  @IsOptional()
+  @MaxLength(254)
+  @IsEmail()
+  email?: string | null;
+
   @Matches(/^[a-z][a-z0-9_-]{1,23}$/) planCode!:string;
   @IsIn(['monthly','yearly']) billingCycle!:string;
   @IsInt() expectedAmount!:number;
@@ -99,8 +106,9 @@ export class PinLoginDto {
 }
 
 export class PhonePinLoginDto {
+  // Existing clients send either login identifier in this field.
   @IsString()
-  @Matches(/^\+?[1-9]\d{7,14}$/)
+  @Length(1, 254)
   phone!: string;
 
   @IsString()
@@ -153,6 +161,12 @@ export class UpdateOutletDto {
 }
 
 export class CreateStaffDto {
+  @Transform(({ value }) => typeof value === 'string' ? value.trim().toLowerCase() || null : value)
+  @IsOptional()
+  @MaxLength(254)
+  @IsEmail()
+  email?: string | null;
+
   @IsUUID()
   outletId!: string;
 
@@ -175,6 +189,12 @@ export class CreateStaffDto {
 }
 
 export class UpdateStaffDto {
+  @Transform(({ value }) => typeof value === 'string' ? value.trim().toLowerCase() || null : value)
+  @IsOptional()
+  @MaxLength(254)
+  @IsEmail()
+  email?: string | null;
+
   @IsOptional() @IsUUID() outletId?: string;
   @IsOptional() @IsString() @IsNotEmpty() name?: string;
   @IsOptional() @IsString() @Matches(/^\+?[1-9]\d{7,14}$/) phone?: string;

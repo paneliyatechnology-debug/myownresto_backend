@@ -1,7 +1,9 @@
+import { MenuItemEntity } from '../menu/entities/menu-item.entity';
 import {
   BadRequestException,
   Body,
   Controller,
+  Delete,
   Get,
   Headers,
   NotFoundException,
@@ -89,7 +91,7 @@ export class RecipeEntity {
   @Column({ name: 'item_id', type: 'uuid' }) itemId!: string;
   @Column({ name: 'portion_size', type: 'varchar', length: 40, default: '1 serving' }) portionSize!: string;
   @Column({ type: 'text', nullable: true }) instructions!: string | null;
-  @Column({ type: 'jsonb', default: [] }) items!: Array<{ ingredientId: string; quantity: number }>;
+  @Column({ type: 'jsonb', default: [] }) items!: Array<{ ingredientId: string; quantity: number; stockOnSettlement?: boolean }>;
   @CreateDateColumn({ name: 'created_at', type: 'timestamptz' }) createdAt!: Date;
   @UpdateDateColumn({ name: 'updated_at', type: 'timestamptz' }) updatedAt!: Date;
 }
@@ -345,8 +347,35 @@ export class InventoryService {
     const balMap = new Map(balances.map((row) => [row.id as string, Number(row.balance)]));
     return ings.map((i) => {
       const balance = balMap.get(i.id) ?? 0;
-      return { ...i, balance, lowStock: balance <= i.reorderLevel };
+      return { ...i, balance, counted: balMap.has(i.id), lowStock: balance <= i.reorderLevel };
     });
+  }
+
+  async recipeDirectory(tenantId: string, outletId: string) {
+    // Only labels referenced by this outlet's recipes. No menu prices or stock balances.
+    const recipes = await this.recipeRepo.find({
+      where: { tenantId, outletId },
+      select: ['id', 'itemId', 'items', 'portionSize', 'instructions', 'updatedAt'],
+    });
+    if (!recipes.length) return { recipes: [] };
+    const dishIds = [...new Set(recipes.map(r => r.itemId))];
+    const stockIds = [...new Set(recipes.flatMap(r => r.items.map(i => i.ingredientId)))];
+    const [dishes, stock] = await Promise.all([
+      this.recipeRepo.manager.find(MenuItemEntity, {
+        where: { tenantId, outletId, id: In(dishIds) }, select: ['id', 'name'],
+      }),
+      this.ingRepo.find({
+        where: { tenantId, outletId, id: In(stockIds) }, select: ['id', 'name', 'unit'],
+      }),
+    ]);
+    const names = new Map(dishes.map(d => [d.id, d.name]));
+    const labels = new Map(stock.map(i => [i.id, i.name + ' (' + i.unit + ')']));
+    return { recipes: recipes.map(r => ({
+      ...r, name: names.get(r.itemId) ?? 'Archived dish',
+      items: r.items.map(({ingredientId, quantity}) => ({
+        ingredientId, quantity, ingredient: labels.get(ingredientId) ?? 'Archived ingredient',
+      })),
+    })) };
   }
 
   async upsertRecipe(
@@ -354,37 +383,62 @@ export class InventoryService {
     body: { outletId?: string; itemId: string; portionSize?: string; instructions?: string; items: Array<{ ingredientId: string; quantity: number }> },
   ) {
     const outletId = resolveOutletId(actor, body.outletId);
-    let recipe = await this.recipeRepo.findOne({
-      where: { tenantId: actor.tenantId, outletId, itemId: body.itemId },
-    });
-    if (!recipe) {
-      recipe = this.recipeRepo.create({
-        tenantId: actor.tenantId,
-        outletId,
-        itemId: body.itemId,
-        portionSize: body.portionSize || '1 serving',
-        instructions: body.instructions ?? null,
-        items: body.items,
-      });
-    } else {
-      recipe.items = body.items;
-      recipe.portionSize = body.portionSize || recipe.portionSize;
-      recipe.instructions = body.instructions ?? recipe.instructions;
+    if (!body.itemId || !Array.isArray(body.items) || !body.items.length || body.items.some(line =>
+      !line?.ingredientId || !Number.isFinite(line.quantity) || line.quantity <= 0 || line.quantity > 1e9)) {
+      throw new BadRequestException('Choose a dish and enter positive ingredient quantities');
     }
-    return this.recipeRepo.save(recipe);
+    const scope = { tenantId: actor.tenantId, outletId };
+    return this.recipeRepo.manager.transaction(async manager => {
+      const item = await manager.findOne(MenuItemEntity, {
+        where: { ...scope, id: body.itemId }, lock: { mode: 'pessimistic_write' },
+      });
+      if (!item) throw new NotFoundException('Dish unavailable in this outlet');
+      const ids = [...new Set(body.items.map(line => line.ingredientId))];
+      if (ids.length !== body.items.length) throw new BadRequestException('Combine duplicate ingredients');
+      const count = await manager.count(IngredientEntity, { where: { ...scope, isActive: true, id: In(ids) } });
+      if (count !== ids.length) throw new BadRequestException('Choose active ingredients from this outlet');
+      const where = { ...scope, itemId: item.id };
+      const recipe = await manager.findOneBy(RecipeEntity, where) ?? manager.create(RecipeEntity, where);
+      recipe.items = body.items.map(({ingredientId, quantity}) => ({ingredientId, quantity, stockOnSettlement: true}));
+      recipe.portionSize = body.portionSize || '1 serving';
+      recipe.instructions = body.instructions ?? recipe.instructions ?? null;
+      return manager.save(recipe);
+    });
   }
 
-  async suggestRecipeAi(dishName: string, portionSize = '1 serving') {
-    return {
-      dishName,
-      portionSize,
-      editable: true,
-      suggestedIngredients: [
-        { name: `${dishName} Primary Base`, quantity: 150, unit: 'g' },
-        { name: 'Cooking Oil / Butter', quantity: 20, unit: 'ml' },
-        { name: 'House Spice Blend', quantity: 10, unit: 'g' },
-      ],
-    };
+  async suggestRecipeAi(actor: AuthenticatedUser, body: { dishName?: string; itemId?: string; outletId?: string }) {
+    const scope = { tenantId: actor.tenantId, outletId: resolveOutletId(actor, body.outletId) };
+    const dish = body.itemId ? await this.recipeRepo.manager.findOneBy(MenuItemEntity, { ...scope, id: body.itemId }) : null;
+    if (body.itemId && !dish) throw new NotFoundException('Dish unavailable in this outlet');
+    const dishName = dish?.name ?? body.dishName?.trim();
+    if (!dishName) throw new BadRequestException('Choose a dish');
+    const [stock, recipes] = await Promise.all([
+      this.ingRepo.find({ where: { ...scope, isActive: true }, select: ['id','name','unit'], order: { name: 'ASC' } }),
+      this.recipeRepo.createQueryBuilder('r').innerJoin(MenuItemEntity, 'm',
+        'm.id=r.item_id AND m.tenant_id=r.tenant_id AND m.outlet_id=r.outlet_id')
+        .where('r.tenant_id=:tenantId AND r.outlet_id=:outletId', scope)
+        .select('m.name','name').addSelect('m.category_id','category').addSelect('r.items','lines')
+        .addSelect('m.id','id').orderBy('r.updated_at','DESC')
+        .getRawMany<{name:string; category:string; id:string; lines:RecipeEntity['items']}>(),
+    ]);
+    const words = (name:string) => new Set(name.toLowerCase().split(/[^\p{L}\p{M}\p{N}]+/u).filter(Boolean));
+    const query = words(dishName);
+    const ranked = recipes.map(r => {
+      const terms = words(r.name);
+      const matches = [...terms].filter(t => query.has(t)).length;
+      const sameCategory = dish && r.category === dish.categoryId;
+      const score = r.id === dish?.id ? 10 : matches * 2 / (terms.size + query.size || 1) + (sameCategory ? 0.25 : 0);
+      return { ...r, score };
+    }).filter(r => r.score > 0 && r.lines[0]?.stockOnSettlement).sort((a,b) => b.score - a.score);
+    const source = ranked[0];
+    const quantities = new Map(source?.lines.map(l => [l.ingredientId, l.quantity]));
+    const suggestedIngredients = stock.flatMap(i => {
+      const quantity = quantities.get(i.id);
+      const named = [...words(i.name)].every(w => query.has(w));
+      if (!quantity && (!named || source?.id === dish?.id && !!dish)) return [];
+      return [{ ingredientId: i.id, name:i.name, unit:i.unit, quantity: quantity ?? null }];
+    });
+    return { dishName, source: source?.name ?? null, suggestedIngredients, ...(body.itemId ? {stock} : {}) };
   }
 
   async createSupplier(actor: AuthenticatedUser, body: { outletId?: string; name: string; phone?: string; gstin?: string }) {
@@ -515,7 +569,8 @@ export class InventoryController {
   }
 
   @Get('recipes')
-  listRecipes(@CurrentUser() u: AuthenticatedUser, @Query('outletId') outletId?: string) {
+  listRecipes(@CurrentUser() u: AuthenticatedUser, @Query('outletId') outletId?: string, @Query('view') view?: string) {
+    if (view === 'directory') return this.invService.recipeDirectory(u.tenantId, resolveOutletId(u, outletId));
     return this.invService['recipeRepo'].find({
       where: { tenantId: u.tenantId, outletId: resolveOutletId(u, outletId) },
     });
@@ -533,9 +588,19 @@ export class InventoryController {
     return this.invService.upsertRecipe(u, body);
   }
 
+  @RequirePermissions(PermissionKey.MANAGE_STOCK)
+  @Delete('recipes/:id')
+  async removeRecipe(@CurrentUser() u: AuthenticatedUser, @Param('id') id: string, @Query('outletId') outletId?: string) {
+    const result = await this.invService['recipeRepo'].delete({
+      tenantId: u.tenantId, outletId: resolveOutletId(u, outletId), id,
+    });
+    return { removed: result.affected === 1 };
+  }
+
+  @RequirePermissions(PermissionKey.MANAGE_STOCK)
   @Post('recipes/ai-suggest')
-  suggestRecipe(@Body() body: { dishName: string; portionSize?: string }) {
-    return this.invService.suggestRecipeAi(body.dishName, body.portionSize);
+  suggestRecipe(@CurrentUser() u: AuthenticatedUser, @Body() body: { dishName?: string; itemId?: string; outletId?: string }) {
+    return this.invService.suggestRecipeAi(u, body);
   }
 
   @RequirePermissions(PermissionKey.MANAGE_STOCK)

@@ -1,4 +1,4 @@
-import { Body, Controller, Delete, Get, HttpException, HttpStatus, Param, Patch, Post, Query, Req } from '@nestjs/common';
+import { Headers, Body, Controller, Delete, Get, HttpException, HttpStatus, Param, Patch, Post, Query, Req } from '@nestjs/common';
 import { PermissionKey } from '../constants/permissions.constant';
 import {
   AuthenticatedUser,
@@ -79,8 +79,8 @@ export class AuthController {
 
   @Public()
   @Post('auth/refresh')
-  refresh(@Body() dto: RefreshTokenDto) {
-    return this.authService.refreshTokens(dto);
+  refresh(@Body() dto: RefreshTokenDto, @Headers('idempotency-key') attempt?: string) {
+    return this.authService.refreshTokens(dto, attempt);
   }
 
   @Post('auth/logout')

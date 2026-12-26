@@ -17,3 +17,10 @@ export function restrictedMenus(role:string, rows:{key:string;allowed:boolean}[]
 export function availableFeatures(features:string[], restricted:string[]=[]){
   return features.filter(key=>!restricted.includes(key));
 }
+
+// Include local assistance without rewriting subscription prices or renewal records.
+export function withLocalAssistant(features:string[], restricted:string[]=[]){
+  const active=availableFeatures(features,restricted);
+  if(active.includes('reports') && !active.includes('ai') && !restricted.includes('ai')) return [...active,'ai'];
+  return active;
+}

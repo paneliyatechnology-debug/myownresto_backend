@@ -30,6 +30,9 @@ export class UserEntity {
   @Column({ type: 'varchar', length: 20, nullable: true })
   phone!: string | null;
 
+  @Column({ type: 'varchar', length: 254, nullable: true })
+  email!: string | null;
+
   @Column({ name: 'pin_hash', type: 'varchar', length: 120, nullable: true })
   pinHash!: string | null;
 

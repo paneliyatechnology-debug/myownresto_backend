@@ -5,7 +5,7 @@ import { IsNull, Repository } from 'typeorm';
 import { AuthenticatedUser } from '../auth/decorators/auth.decorators';
 import { AuditLogService } from '../auth/services/audit-log.service';
 import { RazorpayAccountEntity } from './entities/razorpay-account.entity';
-import { RazorpayClient } from './razorpay.client';
+import { QrProviderOutage, RazorpayClient } from './razorpay.client';
 
 function encryptionKey(): Buffer {
   const key = process.env.PAYMENT_CREDENTIALS_ENCRYPTION_KEY || '';
@@ -60,8 +60,51 @@ export class RazorpayAccountService {
     if (!account) throw new NotFoundException('Razorpay is not configured');
     return { account, keySecret: decryptPaymentSecret(account.encryptedKeySecret, tenantId), webhookSecret: decryptPaymentSecret(account.encryptedWebhookSecret, tenantId) };
   }
-  async resolveEnabledClient(tenantId: string,outletId:string) {
+  async testCheckout(actor:AuthenticatedUser, body:{amountPaise:number;razorpay_payment_id?:string;razorpay_order_id?:string;razorpay_signature?:string}) {
+    this.assertOwner(actor);
+    const amount=body?.amountPaise;
+    if (!Number.isSafeInteger(amount)||amount<100||amount>10000000) throw new BadRequestException('Enter a valid test amount');
+    const {account,keySecret}=await this.secrets(actor.tenantId,actor.outletId);
+    if (!account.lastVerifiedAt||!account.keyId.startsWith('rzp_test_')) throw new BadRequestException('Verify Test credentials first');
+    const client=new RazorpayClient(account.keyId,keySecret);
+    if (body.razorpay_order_id) {
+      client.verifyCheckoutSignature(body.razorpay_order_id,body.razorpay_payment_id||'',body.razorpay_signature||'');
+      await client.assertCapturedPayment(body.razorpay_payment_id||'',body.razorpay_order_id,amount);
+      return {verified:true};
+    }
+    const order=await client.createOrder(amount,'qa_'+crypto.randomUUID());
+    return {key:account.keyId,order_id:order.id,amount:order.amount,currency:order.currency};
+  }
+
+  async previewQr(actor: AuthenticatedUser, amount: number, linkId?: string) {
+    this.assertOwner(actor);
+    if (!Number.isSafeInteger(amount) || amount < 100 || amount > 10000000)
+      throw new BadRequestException('Enter a test amount between ₹1 and ₹1,00,000');
+    const { account, keySecret } = await this.secrets(actor.tenantId, actor.outletId);
+    if (!account.lastVerifiedAt || !/^rzp_test_[A-Za-z0-9]+$/.test(account.keyId))
+      throw new BadRequestException('Verify a Test key before generating a sandbox QR.');
+    const client = new RazorpayClient(account.keyId, keySecret);
+    const scope = crypto.createHash('sha256').update(actor.tenantId+'/'+actor.outletId).digest('hex');
+    if (linkId !== undefined) {
+      if (typeof linkId !== 'string' || !linkId) throw new BadRequestException('Invalid checkout');
+      const link = await client.sandboxLink(scope,amount,linkId);
+      return {paid:link.status==='paid' && link.amount_paid===amount,status:link.status};
+    }
+    try {
+      const qr = await client.createPosQr('sandbox', amount);
+      return { imageUrl: qr.image_url, expiresAt: qr.close_by * 1000 };
+    } catch (error) {
+      if (!(error instanceof QrProviderOutage)) throw error;
+      const link = await client.sandboxLink(scope,amount);
+      return {linkId:link.id,checkoutUrl:link.short_url,expiresAt:link.expire_by*1000};
+    }
+  }
+
+  async resolveEnabledClient(tenantId: string,outletId:string, livePos = false) {
     const { account, keySecret } = await this.secrets(tenantId,outletId);
+    if (livePos && account.keyId.startsWith('rzp_test_')) {
+      throw new BadRequestException('This bill is Live. A Test key cannot collect money. For a sandbox QR, use Settings → Payments → Generate test QR. For real payments, verify and enable Live keys.');
+    }
     if (!account.enabled || !account.lastVerifiedAt) throw new ServiceUnavailableException('Online payment is not enabled for this restaurant');
     if (!/^rzp_(test|live)_[A-Za-z0-9]+$/.test(account.keyId)) throw new ServiceUnavailableException('Invalid payment account configuration');
     return { client: new RazorpayClient(account.keyId, keySecret), keyId: account.keyId, mode: account.keyId.startsWith('rzp_live_') ? 'live' as const : 'test' as const };

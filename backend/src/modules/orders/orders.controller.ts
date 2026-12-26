@@ -100,8 +100,13 @@ export class OrdersController {
     if(feature && user.features && !user.features.includes(feature))throw new ForbiddenException('View unavailable on this plan');
     if(view==='history' && !user.permissions.some(key=>['settle_bill','view_reports'].includes(key)))
       throw new ForbiddenException('Order history access required');
-    if(view==='dashboard' && !user.permissions.some(key=>['create_order','settle_bill','view_reports'].includes(key)))
+    if(view==='dashboard' && !user.permissions.includes(PermissionKey.VIEW_REPORTS))
       throw new ForbiddenException('Dashboard access required');
+    // Single-order POS reconciliation must not grant access to the whole ledger.
+    if (!orderId && !feature && (!user.permissions.some(key => ['settle_bill', 'view_reports'].includes(key))
+        || !user.features?.includes('orders'))) {
+      throw new ForbiddenException('Order history access required');
+    }
     const parsedLimit = limit ? Number(limit) : undefined;
     if (view === 'report' && !user.permissions.includes(PermissionKey.VIEW_REPORTS)) {
       throw new ForbiddenException('Report access required');
@@ -205,8 +210,12 @@ export class OrdersController {
     @Body() dto: CreateOrderDto,
     @Query('view') view?: string,
   ) {
-    const result = await this.ordersService.createOrSyncOrder(user, dto);
-    return view === 'sync' ? { order: { id: result.order.id, orderNumber: result.order.orderNumber } } : result;
+    const result = await this.ordersService.createOrSyncOrder(user, dto, 'live', view === 'sync');
+    if (view === 'sync') {
+      const { id, orderNumber, totalPaise } = result.order;
+      return { order: { id, orderNumber, totalPaise } };
+    }
+    return result;
   }
 
   @RequirePermissions(PermissionKey.CREATE_ORDER)
@@ -227,9 +236,10 @@ export class OrdersController {
     @CurrentUser() user: AuthenticatedUser,
     @Param('id') orderId: string,
     @Query('view') view?: string,
+    @Body() guest?: { customerName?: string; customerPhone?: string },
     @Query('print') print?: string,
   ) {
-    const result = await this.ordersService.sendKot(user, orderId, print === '1');
+    const result = await this.ordersService.sendKot(user, orderId, print === '1', guest);
     if (view !== 'sync') return result;
     return {
       kots: result.kots.map(({ id, kitchenStation }) => ({ id, kitchenStation })),

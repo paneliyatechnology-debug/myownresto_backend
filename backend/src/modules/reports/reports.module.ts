@@ -1,5 +1,5 @@
 import {
-  BadRequestException,
+  BadRequestException, ForbiddenException,
   ConflictException,
   Body,
   Controller,
@@ -197,7 +197,8 @@ export class ReportsController {
   @RequirePermissions(PermissionKey.VIEW_REPORTS)
   @Get('reports/summary')
   summary(@CurrentUser() u: AuthenticatedUser, @Query('outletId') outletId?: string) {
-    return this.reportsService.getDashboardSummary(u.tenantId, outletId);
+    if (outletId && outletId !== u.outletId) throw new ForbiddenException('Select the outlet first');
+    return this.reportsService.getDashboardSummary(u.tenantId, u.outletId);
   }
 
   @RequirePermissions(PermissionKey.VIEW_REPORTS)

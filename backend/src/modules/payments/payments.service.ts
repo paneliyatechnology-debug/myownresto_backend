@@ -1,3 +1,10 @@
+import { DirectUpi, paymentUri, requireOwner, validateDirect } from './direct-upi';
+import { RazorpayAccountService } from './razorpay-account.service';
+import { RazorpayClient } from './razorpay.client';
+import { capturedUpi } from './upi-qr';
+import { Logger } from '@nestjs/common';
+import { applyBillDetails, BillDetails } from '../orders/bill-details';
+import { consumeSettledStock } from '../inventory/settled-stock';
 import {
   BadRequestException,
   ConflictException,
@@ -10,7 +17,7 @@ import {
 } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import * as crypto from 'crypto';
-import { And, DataSource, EntityManager, LessThan, MoreThanOrEqual, Repository } from 'typeorm';
+import { In, And, DataSource, EntityManager, LessThan, MoreThanOrEqual, Repository } from 'typeorm';
 import { orderView } from '../orders/order-response';
 import { assertPaise } from '../../common/money.util';
 import { AccountingService } from '../accounting/accounting.module';
@@ -24,7 +31,7 @@ import { OrdersGateway } from '../realtime/orders.gateway';
 import { PaymentEntity, PaymentMethod } from './entities/payment.entity';
 import { PaymentProvider, RazorpaySandboxAdapter } from './payment-provider.interface';
 
-export interface CapturePaymentInput {
+export interface CapturePaymentInput extends BillDetails {
   orderId: string;
   method: PaymentMethod;
   amountPaise: number;
@@ -50,6 +57,7 @@ export class PaymentsService {
     @Optional() private readonly dataSource?: DataSource,
     @Optional() private readonly accountingService?: AccountingService,
     @Optional() private readonly ordersGateway?: OrdersGateway,
+    @Optional() private readonly accounts?: RazorpayAccountService,
   ) {
     this.provider = new RazorpaySandboxAdapter();
   }
@@ -57,10 +65,14 @@ export class PaymentsService {
   private async assertManualPaymentAllowed(tenantId: string, orderId: string, connection = this.dataSource as DataSource | EntityManager) {
     if (!connection) throw new ServiceUnavailableException('Payment verification is unavailable');
     const rows = await connection.query(
-      `SELECT id FROM online_orders WHERE tenant_id = $1 AND order_id = $2 AND payment_method = 'online_gateway' LIMIT 1`,
+      `SELECT 'online_gateway' AS provider, NULL AS amount_paise FROM online_orders WHERE tenant_id = $1 AND order_id = $2 AND payment_method = 'online_gateway'
+       UNION ALL SELECT provider, amount_paise FROM payments WHERE tenant_id=$1 AND order_id=$2 AND provider IN ('razorpay_pos_qr','direct_upi') AND status='pending' LIMIT 1`,
       [tenantId, orderId],
     );
-    if (rows.length) throw new BadRequestException('Online gateway orders require verified gateway payment');
+    if (rows[0]?.provider === 'direct_upi') {
+      throw new BadRequestException(`₹${(rows[0].amount_paise / 100).toFixed(2)} Direct UPI pending. Ask the owner to review Settings → Payments. Do not collect again.`);
+    }
+    if (rows.length) throw new BadRequestException('This bill requires a verified gateway payment. Do not collect again.');
   }
 
   /** Internal operation: caller must verify gateway evidence and hold the order lock. */
@@ -79,16 +91,255 @@ export class PaymentsService {
     }));
   }
 
-  async createDynamicUpiQr(_actor: AuthenticatedUser, _orderId: string, _amountPaise?: number) {
-    // The existing adapter emits a placeholder VPA and has no payment confirmation.
-    // Never return it as a real merchant QR.
-    throw new ServiceUnavailableException('Live UPI QR payments are not configured for this outlet. Use another verified payment method.');
+  private readonly checking = new Set<string>();
+  private stopped = false;
+
+  async onApplicationBootstrap() {
+    const pending = await this.paymentRepo.find({
+      where: {provider: 'razorpay_pos_qr', status: 'pending'}, select: ['id'],
+    });
+    for (const payment of pending) this.watchQr(payment.id);
+  }
+
+  onModuleDestroy() { this.stopped = true; }
+
+  private watchQr(id: string) {
+    if (this.checking.has(id)) return;
+    this.checking.add(id);
+    const check = async () => {
+      if (this.stopped) return;
+      let delay = 5000;
+      try {
+        if (await this.reconcileQr(id)) {
+          this.checking.delete(id);
+          return;
+        }
+      } catch {
+        delay = 30000;
+        Logger.warn('UPI verification delayed for payment ' + id);
+      }
+      setTimeout(check, delay).unref();
+    };
+    setTimeout(check, 3500).unref();
+  }
+
+  private readonly directBillChanged = `(o.version::text IS DISTINCT FROM p.metadata->>'version'
+    OR o.paid_paise <> 0 OR o.total_paise <> p.amount_paise OR o.payment_mode <> 'live'
+    OR o.status IN ('settled','void') OR o.cancellation_status = 'pending_approval')`;
+
+  async directSettings(actor: AuthenticatedUser) {
+    requireOwner(actor);
+    const scope=[actor.tenantId,actor.outletId];
+    const [config]=await this.paymentRepo.query('SELECT vpa,payee,enabled FROM outlet_direct_upi WHERE tenant_id=$1 AND outlet_id=$2',scope);
+    const pending=await this.paymentRepo.query(`SELECT p.id,p.amount_paise AS "amountPaise",o.total_paise AS "currentTotalPaise",
+      ${this.directBillChanged} AS "billChanged",o.order_number AS "orderNumber",p.metadata->>'vpa' AS vpa,p.created_at AS "createdAt"
+      FROM payments p JOIN orders o ON o.id=p.order_id AND o.tenant_id=p.tenant_id AND o.outlet_id=p.outlet_id
+      WHERE p.tenant_id=$1 AND p.outlet_id=$2 AND p.provider='direct_upi' AND p.status='pending' ORDER BY p.created_at`,scope);
+    return {config:config??null,pending};
+  }
+
+  async saveDirect(actor:AuthenticatedUser,input:DirectUpi) {
+    requireOwner(actor);
+    const {vpa,payee,enabled}=validateDirect(input);
+    await this.dataSource!.transaction(async manager=>{
+      await manager.query(`INSERT INTO outlet_direct_upi(tenant_id,outlet_id,vpa,payee,enabled) VALUES($1,$2,$3,$4,$5)
+        ON CONFLICT(tenant_id,outlet_id) DO UPDATE SET vpa=excluded.vpa,payee=excluded.payee,enabled=excluded.enabled`,
+        [actor.tenantId,actor.outletId,vpa,payee,enabled]);
+      await manager.save(AuditLogEntity,manager.create(AuditLogEntity,{
+        tenantId:actor.tenantId,outletId:actor.outletId,userId:actor.userId,action:'payment_config.direct_upi',
+        resource:'outlet',resourceId:actor.outletId,metadata:{vpa,payee,enabled},
+      }));
+    });
+    return this.directSettings(actor);
+  }
+
+  private displayHash(token: string) {
+    if (typeof token !== 'string' || !/^[a-f0-9]{64}$/.test(token)) throw new BadRequestException('Invalid display key');
+    return crypto.createHash('sha256').update(token).digest('hex');
+  }
+
+  async customerDisplay(token: string) {
+    return this.displayRows("p.metadata->>'displayHash'=$1", [this.displayHash(token)]);
+  }
+
+  outletDisplay(actor:AuthenticatedUser) {
+    if (actor.roleName !== 'qr_display' || !actor.outletId) throw new ForbiddenException('QR display login required');
+    return this.displayRows('p.tenant_id=$1 AND p.outlet_id=$2', [actor.tenantId,actor.outletId]);
+  }
+
+  private displayRows(filter:string, params:string[]) {
+    return this.paymentRepo.query(`
+      SELECT o.order_number AS "orderNumber", t.code AS "tableCode", p.amount_paise AS "amountPaise",
+        CASE WHEN p.provider='direct_upi' THEN p.upi_qr_payload END AS "upiUri",
+        CASE WHEN p.provider='razorpay_pos_qr' THEN p.upi_qr_payload END AS "imageUrl"
+      FROM payments p JOIN orders o ON o.id=p.order_id AND o.tenant_id=p.tenant_id AND o.outlet_id=p.outlet_id
+      LEFT JOIN tables t ON t.id=o.table_id AND t.outlet_id=o.outlet_id
+      WHERE p.provider IN ('direct_upi','razorpay_pos_qr') AND p.status='pending'
+        AND ${filter} AND p.metadata->>'review' IS DISTINCT FROM 'true'
+        AND p.created_at > now()-interval '30 minutes' AND NOT ${this.directBillChanged}
+        AND (p.provider='direct_upi' OR (p.metadata->>'expiresAt')::bigint > extract(epoch from now())*1000)
+      ORDER BY p.created_at`, params);
+  }
+
+  async finishDirect(actor:AuthenticatedUser,id:string,key:string) {
+    requireOwner(actor);
+    await this.decideDirect(actor,id,{approve:true},this.displayHash(key));
+    return {status:'captured'};
+  }
+
+  async decideDirect(actor:AuthenticatedUser,id:string,input:{approve:boolean;utr?:string},originHash?:string) {
+    requireOwner(actor);
+    const utr=typeof input?.utr==='string'?input.utr.trim():'';
+    if (typeof input?.approve!=='boolean'||(input.approve&&!originHash&&!/^\d{12}$/.test(utr)))
+      throw new BadRequestException('Verify the credit and enter the 12-digit bank UTR.');
+    const scope={tenantId:actor.tenantId,outletId:actor.outletId};
+    const where={...scope,id,provider:'direct_upi'};
+    const ref=await this.paymentRepo.findOne({where,select:['orderId']});
+    if (!ref) throw new NotFoundException('Payment request not found');
+    const order=await this.dataSource!.transaction(async manager=>{
+      const lock={mode:'pessimistic_write' as const};
+      const bill=await manager.findOne(OrderEntity,{where:{...scope,id:ref.orderId},lock});
+      const payment=await manager.findOne(PaymentEntity,{where,lock});
+      if (!bill || !payment || payment.status!=='pending') throw new ConflictException('Already reviewed. Refresh payments.');
+      if (originHash && (payment.metadata?.originHash !== originHash || payment.metadata?.userId !== actor.userId))
+        throw new ForbiddenException('Confirm on the original register.');
+      if (input.approve && (bill.version!==payment.metadata?.version || bill.paidPaise!==0 ||
+          bill.totalPaise!==payment.amountPaise || bill.paymentMode!=='live' || ['settled','void'].includes(bill.status) ||
+          bill.cancellationStatus==='pending_approval')) throw new ConflictException('Bill changed. Reconcile bank credit before collecting again.');
+      payment.status=input.approve?'captured':'failed';
+      payment.providerRef=input.approve && !originHash ? utr : null;
+      payment.metadata={...payment.metadata,reviewedBy:actor.userId};
+      await manager.save(PaymentEntity,payment);
+      await manager.save(AuditLogEntity,manager.create(AuditLogEntity,{
+        ...scope,userId:actor.userId,action:input.approve?'payment.captured':'payment.rejected',resource:'payment',resourceId:id,
+        metadata:{method:'upi',amountPaise:payment.amountPaise,confirmation:originHash?'register':'settings'},
+      }));
+      if(input.approve) return this.applyCapturedAmount(bill,payment.amountPaise,actor.name,manager);
+    }).catch(error=>{
+      if(error.constraint==='direct_upi_utr') throw new ConflictException('This UTR was already used.');
+      throw error;
+    });
+    if(order) {
+      this.notifyPayment(order,actor.name);
+      if(this.accountingService) await this.syncSaleJournal(actor,order.id).catch(()=>Logger.warn('Check payment journal '+id));
+    }
+    if (originHash) return;
+    return this.directSettings(actor);
+  }
+
+  async createDynamicUpiQr(actor: AuthenticatedUser, orderId: string, amount?: number, details?: BillDetails & { expectedVersion?:number; displayKey?:string; originKey?:string }) {
+    if (!this.dataSource || !this.accounts) throw new ServiceUnavailableException('Payment verification unavailable');
+    if (!Number.isSafeInteger(amount) || !amount || amount < 100) throw new BadRequestException('Review the payment amount');
+    const scope = {tenantId: actor.tenantId, outletId: actor.outletId};
+    const displayHash = details?.displayKey ? this.displayHash(details.displayKey) : undefined;
+    const originHash = details?.originKey ? this.displayHash(details.originKey) : undefined;
+    const payment = await this.dataSource.transaction(async manager => {
+      const order = await manager.findOne(OrderEntity, {
+        where:{...scope,id:orderId},lock:{mode:'pessimistic_write'},
+      });
+      if (!order || order.paymentMode !== 'live' || ['void','settled'].includes(order.status) ||
+          order.paidPaise !== 0 || order.totalPaise !== amount || order.cancellationStatus === 'pending_approval')
+        throw new ConflictException('Bill changed. Review the order before collecting payment.');
+      this.checkReviewedBill(order, details?.expectedVersion);
+      const prior = await manager.findOne(PaymentEntity,{where:{...scope,orderId,status:'pending',provider:In(['razorpay_pos_qr','direct_upi'])}});
+      if (prior) {
+        if (prior.metadata?.review || prior.amountPaise !== amount || prior.metadata?.version !== order.version ||
+            Number(prior.metadata?.expiresAt) <= Date.now()) throw new ConflictException('Previous QR under review. Do not collect again.');
+        return prior;
+      }
+      await this.assertManualPaymentAllowed(actor.tenantId, orderId, manager);
+      if (details?.customerName || details?.customerPhone) {
+        await applyBillDetails(manager, order, actor, { customerName:details.customerName, customerPhone:details.customerPhone });
+        await manager.save(OrderEntity,order);
+      }
+      const [direct]=await manager.query('SELECT vpa,payee FROM outlet_direct_upi WHERE tenant_id=$1 AND outlet_id=$2 AND enabled FOR SHARE',[actor.tenantId,actor.outletId]);
+      if (direct) {
+        const ref=crypto.randomUUID().replace(/-/g,'');
+        return manager.save(PaymentEntity,manager.create(PaymentEntity,{
+          ...scope,orderId,amountPaise:amount,paymentMode:'live',method:'upi',status:'pending',provider:'direct_upi',
+          idempotencyKey:'direct:'+ref,upiQrPayload:paymentUri(direct,amount,ref),
+          metadata:{displayHash,originHash,version:order.version,userId:actor.userId,vpa:direct.vpa,payee:direct.payee},
+        }));
+      }
+      const account = await this.accounts!.resolveEnabledClient(actor.tenantId, actor.outletId, true).catch(error => {
+        if (error instanceof NotFoundException) throw new BadRequestException('Connect Razorpay Live in Settings → Payments for this outlet.');
+        throw error;
+      });
+      if (account?.mode !== 'live') throw new BadRequestException('Ask the owner to verify and enable Razorpay Live in Settings → Payment for this outlet.');
+      const qr = await account.client.createPosQr(order.id, amount);
+      return manager.save(PaymentEntity, manager.create(PaymentEntity,{
+        ...scope, orderId, amountPaise:amount, paymentMode:'live', method:'upi', status:'pending',
+        provider:'razorpay_pos_qr', idempotencyKey:'pos-qr:'+qr.id, upiQrPayload:qr.image_url,
+        metadata:{displayHash,qrId:qr.id, keyId:account.keyId, expiresAt:qr.close_by*1000, version:order.version, userId:actor.userId},
+      }));
+    });
+    const onDisplay = !!displayHash && payment.metadata?.displayHash === displayHash &&
+      Date.now() - new Date(payment.createdAt).getTime() < 1800000;
+    const canFinish = actor.roleName==='owner' && !!originHash && payment.metadata?.originHash===originHash && payment.metadata?.userId===actor.userId;
+    if (payment.provider==='direct_upi') return {id:payment.id,onDisplay,canFinish,upiUri:payment.upiQrPayload,payee:payment.metadata?.payee,vpa:payment.metadata?.vpa};
+    this.watchQr(payment.id);
+    return {id:payment.id,onDisplay, imageUrl:payment.upiQrPayload, expiresAt:payment.metadata?.expiresAt};
+  }
+
+  async qrState(actor:AuthenticatedUser,id:string) {
+    const [row] = await this.paymentRepo.query(`
+      SELECT CASE WHEN p.status='pending' AND (p.metadata->>'review'='true'
+        OR (p.provider='direct_upi' AND ${this.directBillChanged})) THEN 'review' ELSE p.status END AS status
+      FROM payments p JOIN orders o ON o.id=p.order_id AND o.tenant_id=p.tenant_id AND o.outlet_id=p.outlet_id
+      WHERE p.id=$1 AND p.tenant_id=$2 AND p.outlet_id=$3 AND p.provider IN ('razorpay_pos_qr','direct_upi')`,
+      [id,actor.tenantId,actor.outletId]);
+    if (!row) throw new NotFoundException('QR not found');
+    return {status:row.status};
+  }
+
+  private async reconcileQr(id:string) {
+    const row=await this.paymentRepo.findOneBy({id,provider:'razorpay_pos_qr',status:'pending'});
+    if (!row || row.metadata?.review) return true;
+    const {tenantId,outletId,orderId,amountPaise}=row;
+    const {qrId,keyId,expiresAt,version,userId}=row.metadata!;
+    const {keySecret}=await this.accounts!.secrets(tenantId,outletId,String(keyId));
+    const client=new RazorpayClient(String(keyId),keySecret);
+    const {items}=await client.qrPayments(String(qrId));
+    const ref=capturedUpi(items,amountPaise);
+    if (!ref && Date.now()<Number(expiresAt)+30000) return false;
+    if (!ref) {
+      const qr=await client.qrStatus(String(qrId));
+      if (qr.id!==qrId || qr.status!=='closed') return false;
+      if (qr.payments_count_received===0 && items.every(p=>p.status==='failed')) {
+        await this.paymentRepo.update({id,status:'pending'},{status:'failed'});
+        return true;
+      }
+    }
+    const settled=await this.dataSource!.transaction(async manager=>{
+      const order=await manager.findOne(OrderEntity,{where:{tenantId,outletId,id:orderId},lock:{mode:'pessimistic_write'}});
+      const current=await manager.findOne(PaymentEntity,{where:{id,status:'pending'},lock:{mode:'pessimistic_write'}});
+      if (!current || current.metadata?.review) return;
+      if (!ref || !order || order.version!==version || order.totalPaise!==amountPaise || order.paidPaise ||
+          order.paymentMode!=='live' || order.cancellationStatus==='pending_approval' || ['settled','void'].includes(order.status)) {
+        current.metadata={...current.metadata,review:true,receivedRef:ref};
+        await manager.save(PaymentEntity,current);
+        return;
+      }
+      current.providerRef=ref;
+      current.status='captured';
+      await manager.save(PaymentEntity,current);
+      await manager.save(AuditLogEntity,manager.create(AuditLogEntity,{
+        tenantId,outletId,userId:String(userId),action:'payment.captured',resource:'payment',resourceId:id,metadata:{method:'upi',amountPaise},
+      }));
+      return this.applyCapturedAmount(order,amountPaise,'Razorpay UPI',manager);
+    });
+    if (settled) {
+      this.notifyPayment(settled,'Razorpay UPI');
+      if (this.accountingService) await this.syncSaleJournal({tenantId,outletId,userId:String(userId)} as AuthenticatedUser,orderId)
+        .catch(()=>Logger.warn('Check journal for QR payment '+id));
+    }
+    return true;
   }
 
   /** Collect a physical cash payment against the current server balance (full, partial, or with round-off waive). */
   async collectCashDue(
     actor: AuthenticatedUser,
-    input: {
+    input: BillDetails & {
       orderId: string;
       amountPaise: number;
       tenderedPaise: number;
@@ -118,10 +369,12 @@ export class PaymentsService {
         if (prior.orderId !== order.id || prior.outletId !== actor.outletId || prior.method !== 'cash' || prior.amountPaise !== input.amountPaise || prior.tenderedPaise !== input.tenderedPaise || Number(prior.metadata?.initialChangeReturnedPaise ?? 0) !== returned) throw new BadRequestException('Payment request conflicts with an earlier payment');
         return { payment: prior, order, deduplicated: true };
       }
-      const gateway = await manager.query(`SELECT id FROM online_orders WHERE tenant_id=$1 AND order_id=$2 AND payment_method='online_gateway' LIMIT 1`, [actor.tenantId, order.id]);
-      if (gateway.length) throw new BadRequestException('Online gateway orders require verified gateway payment');
+      await this.assertManualPaymentAllowed(actor.tenantId, order.id, manager);
       if (order.paymentMode === 'test') throw new BadRequestException('Test orders cannot be settled with live cash');
       if (['void', 'settled'].includes(order.status)) throw new BadRequestException('Order is not payable');
+      this.checkReviewedBill(order, input.expectedVersion);
+      if (input.adjustments && input.expectedVersion === undefined) throw new BadRequestException('Review the bill first');
+      await applyBillDetails(manager, order, actor, input);
       const due = order.totalPaise - order.paidPaise;
       this.checkReviewedBill(order, input.expectedVersion, input.expectedDuePaise);
       const flexibleMode = Boolean(input.allowPartial || input.waiveShortfall);
@@ -166,6 +419,7 @@ export class PaymentsService {
         order.status = 'settled';
       }
       await manager.save(OrderEntity, order);
+      if (isSettling) await consumeSettledStock(manager, order);
       if (isSettling && order.tableId) {
         await manager.update(TableEntity, { id: order.tableId, tenantId: actor.tenantId, outletId: actor.outletId, activeOrderId: order.id }, { status: 'free', activeOrderId: null, mergedIntoTableId: null });
       }
@@ -226,16 +480,16 @@ export class PaymentsService {
   }
 
   async capturePayment(actor: AuthenticatedUser, input: CapturePaymentInput) {
-    const { payments, order, deduplicated } = await this.captureBatch(actor, input.orderId, [input], false);
+    const { payments, order, deduplicated } = await this.captureBatch(actor, input.orderId, [input], false, undefined, input);
     return { payment: payments[0], order, deduplicated };
   }
 
-  async settleOrderSplits(actor: AuthenticatedUser, input: {
+  async settleOrderSplits(actor: AuthenticatedUser, input: BillDetails & {
     orderId: string;
     expectedVersion?: number;
     splits: Omit<CapturePaymentInput, 'orderId'>[];
   }, syncJournalSeparately = false) {
-    const result = await this.captureBatch(actor, input.orderId, input.splits, true, input.expectedVersion);
+    const result = await this.captureBatch(actor, input.orderId, input.splits, true, input.expectedVersion, input);
     if (!syncJournalSeparately && this.accountingService && !result.deduplicated) {
       await this.syncSaleJournal(actor, result.order.id);
     }
@@ -251,7 +505,7 @@ export class PaymentsService {
   }
 
   private async captureBatch(actor: AuthenticatedUser, orderId: string,
-    splits: Omit<CapturePaymentInput, 'orderId'>[], full: boolean, expectedVersion?: number) {
+    splits: Omit<CapturePaymentInput, 'orderId'>[], full: boolean, expectedVersion?: number, details?: BillDetails) {
     if (!this.dataSource) throw new ServiceUnavailableException('Payment verification is unavailable');
     if (!Array.isArray(splits) || !splits.length) throw new BadRequestException('At least one payment split is required');
     const inputs = splits.map(split => {
@@ -288,12 +542,19 @@ export class PaymentsService {
         return { order, payments: prior, deduplicated: true };
       }
       if (order.status === 'void' || order.paymentMode === 'test') throw new BadRequestException('Cannot pay a voided or test order');
+      this.checkReviewedBill(order, expectedVersion);
+      if (details?.adjustments && (!full || expectedVersion === undefined)) throw new BadRequestException('Review the bill first');
+      await applyBillDetails(manager, order, actor, details);
       const due = order.totalPaise - order.paidPaise;
       if (order.status === 'settled' || due <= 0) throw new ConflictException('Order is already settled. Do not collect payment again.');
-      this.checkReviewedBill(order, expectedVersion);
       if (total > due) throw new ConflictException('Payment exceeds remaining due. Refresh the bill.');
       if (full && total < due) throw new ConflictException('Split total is less than remaining due. Refresh the bill.');
       await this.assertManualPaymentAllowed(actor.tenantId, order.id, manager);
+      if (inputs.some(split => split.method === 'upi')) {
+        const direct = await manager.query('SELECT 1 FROM outlet_direct_upi WHERE tenant_id=$1 AND outlet_id=$2 AND enabled',
+          [actor.tenantId,actor.outletId]);
+        if (direct.length) throw new ForbiddenException('Direct UPI requires a QR request and owner approval.');
+      }
       const captured: PaymentEntity[] = [];
       for (const input of inputs) {
         const payment = await this.saveSplit(payments, actor, order, input);
@@ -492,6 +753,7 @@ export class PaymentsService {
       throw new NotFoundException('Payment reference not found');
     }
 
+    if (['razorpay_pos_qr','direct_upi'].includes(payment.provider)) throw new ForbiddenException('Use QR verification');
     await this.assertManualPaymentAllowed(payment.tenantId, payment.orderId);
 
     // Idempotent: if already captured, return without double-counting
@@ -520,7 +782,7 @@ export class PaymentsService {
       where: { id: paymentId, tenantId: actor.tenantId },
     });
     if (!payment) throw new NotFoundException('Payment not found');
-    if (['razorpay', 'razorpay_test', 'razorpay_live'].includes(payment.provider)) {
+    if (['razorpay', 'razorpay_test', 'razorpay_live', 'razorpay_pos_qr'].includes(payment.provider)) {
       throw new ServiceUnavailableException('Razorpay refunds require verification with the restaurant payment account');
     }
     if (payment.status !== 'captured') {
@@ -564,9 +826,9 @@ export class PaymentsService {
     return payment;
   }
 
-  async listOrderPayments(tenantId: string, orderId: string) {
+  async listOrderPayments(tenantId: string, orderId: string, outletId: string) {
     return this.paymentRepo.find({
-      where: { tenantId, orderId },
+      where: { tenantId, orderId, outletId },
       order: { createdAt: 'ASC' },
     });
   }
@@ -621,6 +883,7 @@ export class PaymentsService {
       }
     }
     const saved = await (manager?.getRepository(OrderEntity) ?? this.orderRepo).save(order);
+    if (manager) await consumeSettledStock(manager, saved);
     if (!manager) this.notifyPayment(saved, cashierName);
     return saved;
   }

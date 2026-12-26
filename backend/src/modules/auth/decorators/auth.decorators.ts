@@ -13,6 +13,7 @@ export interface AuthenticatedUser {
   sessionId?: string;
   tenantId: string;
   outletId: string;
+  outletType?: string;
   roleId: string;
   roleName: string;
   restrictedMenus?:string[];

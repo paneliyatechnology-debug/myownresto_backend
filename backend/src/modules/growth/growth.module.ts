@@ -1,4 +1,20 @@
-import {availableFeatures} from '../auth/constants/feature-access';
+import {converse} from './conversation';
+import {askHotelAi, analyzeHotelDocument} from './hotel-ai-engine';
+import {
+  AI_HISTORY_NOTICE,
+  AI_HISTORY_RETENTION_DAYS,
+  deleteAiConversation,
+  getAiConversation,
+  listAiConversations,
+  recordConfirmedOrderInHistory,
+  runAiHistoryMaintenance,
+  saveAiTurn,
+} from './ai-history';
+import {confirmOrderDraft, ConfirmOrderDraftInput} from './confirm-order-draft';
+import {scanDocument} from './scan';
+import {FileInterceptor} from '@nestjs/platform-express';
+import {UploadedFile,UseInterceptors} from '@nestjs/common';
+import {withLocalAssistant} from '../auth/constants/feature-access';
 import {WaitlistEntity,ReservationEntity} from '../channels/channels.module';
 export {WaitlistEntity,ReservationEntity};
 import {billingProfile,recordPayment} from './subscription-tax';
@@ -9,6 +25,7 @@ import {
   BadRequestException,
   Body,
   Controller,
+  Delete,
   ForbiddenException,
   Get,
   Injectable,
@@ -262,51 +279,65 @@ export class GrowthService {
     return this.campaignRepo.find({ where: { tenantId }, order: { createdAt: 'DESC' } });
   }
 
-  /**
-   * Safe, tenant-scoped read-only Owner AI Assistant (no raw SQL).
-   */
-  async askOwnerAssistant(actor: AuthenticatedUser, question: string) {
-    const orders = await this.orderRepo.find({ where: { tenantId: actor.tenantId, paymentMode: 'live' } });
-    const settled = orders.filter((o) => o.status === 'settled');
-    const voided = orders.filter((o) => o.status === 'void');
-    const totalSalesPaise = settled.reduce((s, o) => s + o.totalPaise, 0);
-    const totalDiscountPaise = settled.reduce((s, o) => s + (o.discountPaise || 0), 0);
-    const totalSalesRupees = (totalSalesPaise / 100).toFixed(2);
-    const avgTicketRupees = settled.length > 0 ? (totalSalesPaise / settled.length / 100).toFixed(2) : '0.00';
-    const voidRate = orders.length > 0 ? ((voided.length / orders.length) * 100).toFixed(1) : '0.0';
-
-    const todayKey = new Date().toISOString().slice(0, 10);
-    const todaySettled = settled.filter(
-      (o) => o.createdAt && new Date(o.createdAt).toISOString().slice(0, 10) === todayKey,
-    );
-    const todaySalesRupees = (todaySettled.reduce((s, o) => s + o.totalPaise, 0) / 100).toFixed(2);
-
-    const q = question.toLowerCase();
-    let insight = `Tenant ${actor.tenantId.slice(0, 8)}: ${settled.length} settled orders totaling ₹${totalSalesRupees} (avg ticket ₹${avgTicketRupees}). Today: ${todaySettled.length} orders (₹${todaySalesRupees}).`;
-    if (orders.length === 0) {
-      insight = `No order history is available yet for tenant ${actor.tenantId.slice(0, 8)} to generate sales or trend forecasts.`;
-    } else if (q.includes('void') || q.includes('cancel')) {
-      insight = `Void analysis: ${voided.length} voided out of ${orders.length} total orders (${voidRate}% void rate).`;
-    } else if (q.includes('discount')) {
-      insight = `Discount analysis: ₹${(totalDiscountPaise / 100).toFixed(2)} total discounts across ${settled.length} settled orders.`;
-    } else if (q.includes('today')) {
-      insight = `Today (${todayKey}): ${todaySettled.length} settled orders totaling ₹${todaySalesRupees}. Overall: ${settled.length} orders (₹${totalSalesRupees}).`;
+  async askOwnerAssistant(actor: AuthenticatedUser, question: string, topic?: unknown, history?: unknown, conversationId?: string) {
+    const result = await askHotelAi(this.orderRepo, actor, question, topic, history);
+    await this.aiLogRepo.save(this.aiLogRepo.create({
+      tenantId: actor.tenantId, outletId: actor.outletId, userId: actor.userId,
+      feature: 'owner_chat', prompt: result.intent, response: 'proposal' in result && result.proposal ? 'preview' : result.orderDraft ? 'draft' : result.provider,
+    }));
+    try {
+      const saved = await saveAiTurn(this.orderRepo.manager, actor, { conversationId, question, reply: result });
+      return { ...result, ...saved, retentionNotice: AI_HISTORY_NOTICE };
+    } catch {
+      return { ...result, retentionDays: AI_HISTORY_RETENTION_DAYS, retentionNotice: AI_HISTORY_NOTICE };
     }
+  }
 
-    const response = `${insight} [Verified read-only query for: "${question}"]`;
+  async analyzeAiDocument(actor: AuthenticatedUser, buffer: Buffer, question?: string, mimetype?: string, conversationId?: string) {
+    const result = await analyzeHotelDocument(buffer, question, mimetype);
+    await this.aiLogRepo.save(this.aiLogRepo.create({
+      tenantId: actor.tenantId, outletId: actor.outletId, userId: actor.userId,
+      feature: 'owner_scan', prompt: 'scan', response: result.provider,
+    }));
+    try {
+      const label = typeof question === 'string' && question.trim() && question.trim().toLowerCase() !== 'scan document'
+        ? `Document scan · ${question.trim()}`
+        : 'Scanned document';
+      const saved = await saveAiTurn(this.orderRepo.manager, actor, { conversationId, question: label, reply: result });
+      return { ...result, ...saved, retentionNotice: AI_HISTORY_NOTICE };
+    } catch {
+      return { ...result, retentionDays: AI_HISTORY_RETENTION_DAYS, retentionNotice: AI_HISTORY_NOTICE };
+    }
+  }
 
-    await this.aiLogRepo.save(
-      this.aiLogRepo.create({
-        tenantId: actor.tenantId,
-        outletId: actor.outletId,
-        userId: actor.userId,
-        feature: 'owner_chat',
-        prompt: question,
-        response,
-      }),
+  listConversations(actor: AuthenticatedUser) {
+    return listAiConversations(this.orderRepo.manager, actor);
+  }
+
+  getConversation(actor: AuthenticatedUser, id: string) {
+    return getAiConversation(this.orderRepo.manager, actor, id);
+  }
+
+  deleteConversation(actor: AuthenticatedUser, id: string) {
+    return deleteAiConversation(this.orderRepo.manager, actor, id);
+  }
+
+  async confirmAiOrderDraft(actor: AuthenticatedUser, body: ConfirmOrderDraftInput) {
+    const confirmed = await confirmOrderDraft(
+      { orderRepo: this.orderRepo, aiLogRepo: this.aiLogRepo, ordersService: this.ordersService },
+      actor,
+      body,
     );
-
-    return { answer: response, provider: process.env.ANTHROPIC_API_KEY ? 'claude' : 'safe-local-tool' };
+    if (body?.conversationId) {
+      await recordConfirmedOrderInHistory(
+        this.orderRepo.manager,
+        actor,
+        body.conversationId,
+        body.messageId,
+        confirmed,
+      ).catch(() => {});
+    }
+    return confirmed;
   }
 
   async getOrCreateSubscription(tenantId: string, outletId: string) {
@@ -470,6 +501,27 @@ export class SubscriptionCheckoutService {
   }
 }
 
+@Injectable()
+export class AiHistoryRetentionService {
+  constructor(private readonly db: DataSource) {}
+  private startup?: NodeJS.Timeout;
+  private interval?: NodeJS.Timeout;
+  onModuleInit() {
+    this.startup = setTimeout(() => {
+      void runAiHistoryMaintenance(this.db).catch(() => console.error('AI history maintenance unavailable'));
+    }, 30000);
+    this.startup.unref();
+    this.interval = setInterval(() => {
+      void runAiHistoryMaintenance(this.db).catch(() => console.error('AI history maintenance unavailable'));
+    }, 6 * 60 * 60 * 1000);
+    this.interval.unref();
+  }
+  onModuleDestroy() {
+    if (this.startup) clearTimeout(this.startup);
+    if (this.interval) clearInterval(this.interval);
+  }
+}
+
 @Controller('api/v1')
 export class GrowthController {
   constructor(private readonly growthService: GrowthService, private readonly checkout: SubscriptionCheckoutService) {}
@@ -535,8 +587,42 @@ export class GrowthController {
 
   @RequirePermissions(PermissionKey.VIEW_REPORTS)
   @Post('ai/assistant')
-  askAi(@CurrentUser() u: AuthenticatedUser, @Body('question') question: string) {
-    return this.growthService.askOwnerAssistant(u, question || 'Summary');
+  @UseInterceptors(FileInterceptor('file',{limits:{fileSize:8*1024*1024,files:1,fields:6}}))
+  askAi(
+    @CurrentUser() u: AuthenticatedUser,
+    @Body('question') question: string,
+    @Body('topic') topic: unknown,
+    @Body('history') history: unknown,
+    @Body('conversationId') conversationId: string | undefined,
+    @UploadedFile() file?: { buffer: Buffer; mimetype?: string },
+  ) {
+    if (file?.buffer?.length) return this.growthService.analyzeAiDocument(u, file.buffer, question, file.mimetype, conversationId);
+    if (file || !question?.trim?.()) throw new BadRequestException('Choose a non-empty PDF, JPEG or PNG, or type a question.');
+    return this.growthService.askOwnerAssistant(u, question, topic, history, conversationId);
+  }
+
+  @RequirePermissions(PermissionKey.VIEW_REPORTS)
+  @Get('ai/conversations')
+  listAiConversations(@CurrentUser() u: AuthenticatedUser) {
+    return this.growthService.listConversations(u);
+  }
+
+  @RequirePermissions(PermissionKey.VIEW_REPORTS)
+  @Get('ai/conversations/:id')
+  getAiConversation(@CurrentUser() u: AuthenticatedUser, @Param('id') id: string) {
+    return this.growthService.getConversation(u, id);
+  }
+
+  @RequirePermissions(PermissionKey.VIEW_REPORTS)
+  @Delete('ai/conversations/:id')
+  deleteAiConversation(@CurrentUser() u: AuthenticatedUser, @Param('id') id: string) {
+    return this.growthService.deleteConversation(u, id);
+  }
+
+  @RequirePermissions(PermissionKey.VIEW_REPORTS, PermissionKey.CREATE_ORDER)
+  @Post('ai/orders/confirm')
+  confirmAiOrder(@CurrentUser() u: AuthenticatedUser, @Body() body: ConfirmOrderDraftInput) {
+    return this.growthService.confirmAiOrderDraft(u, body);
   }
 
   @Post('growth/aggregator/simulate/:provider')
@@ -582,18 +668,18 @@ export class GrowthController {
   @Get('saas/access')
   async getAccess(@CurrentUser() u:AuthenticatedUser){
     const sub=await this.growthService.getOrCreateSubscription(u.tenantId,u.outletId);
-    return {id:u.userId,tenantId:u.tenantId,name:u.name,outletId:u.outletId,role:u.roleName,permissions:u.permissions,...(u.roleName==='owner'?{planCode:sub.planCode,billingCycle:sub.billingCycle,isTest:sub.isTest}:{}),
+    return {id:u.userId,tenantId:u.tenantId,name:u.name,outletId:u.outletId,outletType:u.outletType,role:u.roleName,permissions:u.permissions,...(u.roleName==='owner'?{planCode:sub.planCode,billingCycle:sub.billingCycle,isTest:sub.isTest}:{}),
       status:sub.status,requiresPayment:sub.requiresPayment,expiresAt:sub.expiresAt,
-      paymentRequired:sub.requiresPayment && blocked(sub),entitlements:availableFeatures(sub.entitlements,u.restrictedMenus)};
+      paymentRequired:sub.requiresPayment && blocked(sub),entitlements:withLocalAssistant(sub.entitlements,u.restrictedMenus)};
   }
 
   @RequirePermissions(PermissionKey.VIEW_REPORTS)
   @Get('saas/subscription')
   async getSub(@CurrentUser() u: AuthenticatedUser) {
     const sub=await this.growthService.getOrCreateSubscription(u.tenantId,u.outletId);
-    if(u.roleName!=='owner') return {...sub,entitlements:availableFeatures(sub.entitlements,u.restrictedMenus)};
+    if(u.roleName!=='owner') return {...sub,entitlements:withLocalAssistant(sub.entitlements,u.restrictedMenus)};
     const row=await this.checkout.renewals.latest(u.tenantId);
-    return {...sub,renewal:row && {subscriptionId:row.mandate_id,status:row.mandate_status,
+    return {...sub,entitlements:withLocalAssistant(sub.entitlements,u.restrictedMenus),renewal:row && {subscriptionId:row.mandate_id,status:row.mandate_status,
       active:row.state==='recurring',plan:row.plan_code,cycle:row.billing_cycle,amount:row.amount_paise,nextCharge:row.next_charge}};
   }
 
@@ -655,7 +741,7 @@ export class GrowthController {
     ]),
   ],
   controllers: [GrowthController, SwiggyController],
-  providers: [GrowthService, SubscriptionCheckoutService, SwiggyBridge],
+  providers: [GrowthService, SubscriptionCheckoutService, AiHistoryRetentionService, SwiggyBridge],
   exports: [GrowthService],
 })
 export class GrowthModule {}

@@ -26,7 +26,7 @@ async function sendDevice(device:Device, data:Record<string,string>) {
 }
 
 type Kind = 'order' | 'kot' | 'ready' | 'served' | 'recalled';
-type Alert = {ticketId?:string; id:string; orderId:string; kind:Kind; tenantId:string; outletId:string; title:string; body:string};
+type Alert = {creatorId?:string; ticketId?:string; id:string; orderId:string; kind:Kind; tenantId:string; outletId:string; title:string; body:string};
 type Recipient = {outlet:string; tableCode:string|null; orderNumber:string; testOrder:boolean; userId:string; role:string; grants:{key:string;allowed:boolean}[]; features:string[];
   requiresPayment:boolean; status:string; expiresAt:Date|null; isTest:boolean; endpoint?:string; keys:Device['keys']};
 
@@ -36,7 +36,7 @@ export function eligible(kind:Kind, role:string, features:string[], rights:strin
   }
   const head = role === 'owner' || role === 'manager';
   return kind==='kot'
-    ? (head || role==='kitchen') && features.includes('kds') && rights.includes('update_kds')
+    ? role==='kitchen' && features.includes('kds') && rights.includes('update_kds')
     : head && features.includes('orders') && (rights.includes('view_reports') || rights.includes('settle_bill'));
 }
 
@@ -177,6 +177,7 @@ export class StaffAlerts implements EntitySubscriberInterface {
     const isKot=metadata.tableName==='kots';
     const {id,tenantId,outletId}=entity;
     const alert:Alert={
+      creatorId:isKot ? undefined : entity.staffUserId ?? entity.lastEditedByUserId,
       id,tenantId,outletId,orderId:isKot?entity.orderId:id,kind:isKot?'kot':'order',
       title:(isKot?(entity.isVoidKot?'Void KOT':'New KOT'):'New order'),
       body:isKot?[entity.kotNumber,entity.kitchenStation].filter(Boolean).join(' · '):
@@ -228,17 +229,15 @@ export class StaffAlerts implements EntitySubscriberInterface {
   private async deliver(alert:Alert) {
     const {tenantId,outletId,kind}=alert;
     const targeted = Boolean(alert.ticketId);
-    const roles = targeted ? ['waiter'] : kind === 'kot' ? ['owner','manager','kitchen'] : ['owner','manager'];
-    // Use the original waiter, never the last editor. If a host opened the bill,
-    // resolve the sender from this specific ticket's committed activity.
+    const roles = targeted ? ['waiter'] : kind === 'kot' ? ['kitchen'] : ['owner','manager'];
+    // A merge can move the ticket to another bill. Only the exact KOT's
+    // recorded sender may receive it, even if someone else opened the table.
     const target = targeted ? `
-      AND u.id=coalesce(
-        (SELECT w.id FROM users w JOIN roles wr ON wr.id=w.role_id AND wr.tenant_id=$1
-         WHERE w.id=b.staff_user_id AND w.tenant_id=$1 AND w.outlet_id=$2 AND wr.name='waiter'),
-        (SELECT a.actor_user_id FROM order_activities a
-         WHERE a.tenant_id=$1 AND a.outlet_id=$2 AND a.order_id=b.id
-           AND a.action='kot_sent' AND a.actor_role='waiter' AND a.new_value->'kotIds' ? $5::text
-         ORDER BY a.created_at DESC LIMIT 1)
+      AND u.id=(
+        SELECT a.actor_user_id FROM order_activities a
+        WHERE a.tenant_id=$1 AND a.outlet_id=$2 AND a.action='kot_sent'
+          AND a.actor_role='waiter' AND a.new_value->'kotIds' ? $5::text
+        ORDER BY a.created_at DESC LIMIT 1
       ) AND b.status <> 'void'
       AND EXISTS (SELECT 1 FROM kots k WHERE k.id=$5::text::uuid AND k.order_id=b.id
         AND k.tenant_id=$1 AND k.outlet_id=$2 AND k.status=$6 AND NOT k.is_void_kot)` : '';
@@ -263,10 +262,12 @@ export class StaffAlerts implements EntitySubscriberInterface {
         AND r.name=ANY($3::varchar[]) ${target}`,params);
     if (!rows.length) return;
     const {outlet,tableCode,orderNumber,testOrder}=rows[0];
-    const message={...alert,title:(testOrder?'TEST · ':'')+alert.title,
+    const {creatorId, ...payload} = alert;
+    const message={...payload,title:(testOrder?'TEST · ':'')+alert.title,
       body:[outlet,tableCode,kind!=='order'?orderNumber:null,alert.body].filter(Boolean).join(' · ')};
     const sent=new Set<string>();
     for(const row of rows) {
+      if(row.userId === creatorId) continue;
       if(row.requiresPayment && blocked(row))continue;
       const rights=effectivePermissions(row.grants);
       if(!eligible(kind,row.role,availableFeatures(row.features,restrictedMenus(row.role,row.grants)),rights))continue;

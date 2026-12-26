@@ -10,7 +10,7 @@ import {
   IsUUID,
   Min,
   Max,
-  Length,
+  Length, Matches,
   ValidateNested,
 } from 'class-validator';
 import { Type } from 'class-transformer';
@@ -43,6 +43,8 @@ export class OrderItemInputDto {
 }
 
 class BillChargesDto {
+  @IsOptional() @IsString() @Length(0, 100) customerName?: string;
+  @IsOptional() @Matches(/^(?:\+91)?\d{10}$/) customerPhone?: string;
   @IsOptional() @IsIn(['none', 'percent', 'flat']) discountType?: DiscountType;
   @IsOptional() @IsInt() @Min(0) discountValue?: number;
   @IsOptional() @IsInt() @Min(0) @Max(100) serviceChargeRate?: number;

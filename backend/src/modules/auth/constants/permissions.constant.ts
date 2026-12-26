@@ -1,5 +1,6 @@
 import {menuPrefix} from './feature-access';
 export enum RoleName {
+  QR_DISPLAY = 'qr_display',
   OWNER = 'owner',
   MANAGER = 'manager',
   CASHIER = 'cashier',
@@ -28,6 +29,7 @@ export enum PermissionKey {
  * Default permission matrix per role for every newly signed-up restaurant.
  */
 export const DEFAULT_ROLE_PERMISSIONS: Record<RoleName, PermissionKey[]> = {
+  [RoleName.QR_DISPLAY]: [],
   [RoleName.OWNER]: Object.values(PermissionKey),
   [RoleName.MANAGER]: [
     PermissionKey.VIEW_REPORTS,

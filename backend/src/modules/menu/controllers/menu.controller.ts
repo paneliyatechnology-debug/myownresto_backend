@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import {
   BadRequestException,
   Body,
@@ -94,8 +95,22 @@ export class MenuController {
     @CurrentUser() user: AuthenticatedUser,
     @Query('outletId') outletId?: string,
     @Query('view') view?: string,
+    @Query('include') include?: string,
+    @Query('images') images?: string,
   ) {
-    return this.menuService.listItems(user.tenantId, outletId ?? user.outletId, view);
+    const outlet = outletId ?? user.outletId;
+    const items = this.menuService.listItems(user.tenantId, outlet, view);
+    if (include !== 'categories') return items;
+    return Promise.all([items, this.menuService.listCategories(user.tenantId, outlet)])
+      .then(([items, categories]) => {
+        if (view !== 'register') return { items, categories };
+        const hash = createHash('sha256');
+        for (const item of items) hash.update(item.id).update(item.imageUrl ?? '');
+        const imageRevision = hash.digest('hex');
+        if (images !== imageRevision) return { items, categories, imageRevision };
+        return { items: items.map(item => ({ ...item, imageUrl: undefined })),
+          categories, imageRevision, reuseImages: true };
+      });
   }
 
   @RequirePermissions(PermissionKey.EDIT_MENU)

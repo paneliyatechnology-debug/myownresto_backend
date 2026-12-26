@@ -25,6 +25,7 @@ export class KdsGateway implements OnGatewayInit {
         });
         if (!claims.tenantId || !claims.userId) throw new Error();
         const session = await this.auth.resolveSession(claims);
+        if (session.roleName === 'qr_display') throw new Error('Display only');
         const user = outletId && outletId !== session.outletId
           ? await this.auth.selectOutlet(session, outletId) : session;
         if (!user.outletId || ![PermissionKey.UPDATE_KDS, PermissionKey.CREATE_ORDER, PermissionKey.SETTLE_BILL]

@@ -1,3 +1,4 @@
+import { ticketReference } from '../../common/ticket-reference';
 import { StaffAlerts } from '../auth/staff-alerts';
 import { BadRequestException, Injectable, Logger, NotFoundException, Optional } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
@@ -74,7 +75,7 @@ export class KotService {
     const repo = manager.getRepository(KotEntity);
     const created: KotEntity[] = [];
     for (const [station, stationItems] of byStation.entries()) {
-      const kotNumber = `KOT-${Date.now().toString().slice(-5)}-${station.slice(0, 3).toUpperCase()}`;
+      const kotNumber = `${ticketReference('KOT')}-${station.slice(0, 3).toUpperCase()}`;
       const kot = await repo.save(
         repo.create({
           tenantId,
@@ -120,7 +121,7 @@ export class KotService {
         tenantId,
         outletId,
         orderId,
-        kotNumber: `VOID-${Date.now().toString().slice(-5)}`,
+        kotNumber: ticketReference('VOID'),
         kitchenStation: item.kitchenStation || 'main',
         status: 'preparing',
         isVoidKot: true,
@@ -162,13 +163,43 @@ export class KotService {
     return tickets.filter(ticket => ticket.items?.length);
   }
 
-  async updateStatus(actor: AuthenticatedUser, kotId: string, status: KotStatus) {
+  async waiterTicket(actor: AuthenticatedUser, id: string, manager = this.kotRepo.manager) {
+    if (actor.roleName !== 'waiter' || !actor.features?.includes('pos') ||
+        !actor.permissions.includes('create_order')) {
+      throw new NotFoundException('Ticket unavailable');
+    }
+    // The table opener and the sender can differ, even on the same bill.
+    const [ticket] = await manager.query(`
+      SELECT k.id, k.kot_number AS "kotNumber", k.status, k.kitchen_station AS "kitchenStation",
+        o.order_number AS "orderNumber", o.order_type AS "orderType",
+        t.code AS "tableCode", t.name AS "tableName",
+        (SELECT jsonb_agg(line) FROM jsonb_array_elements(k.items) line
+          JOIN order_items i ON i.id::text=line->>'orderItemId' AND i.order_id=k.order_id
+          AND i.tenant_id=k.tenant_id AND NOT i.is_voided AND i.quantity>0) AS items
+      FROM kots k
+      JOIN orders o ON o.id=k.order_id AND o.tenant_id=k.tenant_id AND o.outlet_id=k.outlet_id
+      LEFT JOIN tables t ON t.id=o.table_id AND t.tenant_id=k.tenant_id AND t.outlet_id=k.outlet_id
+      WHERE k.tenant_id=$1 AND k.outlet_id=$2 AND k.id=$3 AND NOT k.is_void_kot AND o.status<>'void'
+        AND $4::uuid=(SELECT a.actor_user_id FROM order_activities a
+          WHERE a.tenant_id=k.tenant_id AND a.outlet_id=k.outlet_id AND a.order_id=k.order_id
+          AND a.action='kot_sent' AND a.actor_role='waiter' AND a.new_value->'kotIds' ? k.id::text
+          ORDER BY a.created_at DESC LIMIT 1)
+    `, [actor.tenantId, actor.outletId, id, actor.userId]);
+    if (!ticket?.items?.length) throw new NotFoundException('Ticket unavailable');
+    return ticket;
+  }
+
+  async updateStatus(actor: AuthenticatedUser, kotId: string, status: KotStatus, ownTicket = false) {
     const { saved, changed } = await this.kotRepo.manager.transaction(async manager => {
       const kot = await manager.findOne(KotEntity, {
         lock: { mode: 'pessimistic_write' },
         where: { id: kotId, tenantId: actor.tenantId, outletId: actor.outletId },
       });
       if (!kot) throw new NotFoundException('KOT not found');
+      if (ownTicket) {
+        if (status !== 'served') throw new BadRequestException('Only service is allowed');
+        await this.waiterTicket(actor, kotId, manager);
+      }
       if (!['preparing', 'ready', 'served'].includes(status) ||
           (status === 'served' && kot.status !== 'ready' && kot.status !== 'served') ||
           (kot.status === 'served' && status !== 'served')) {
@@ -197,7 +228,7 @@ export class KotService {
       return { saved: ticket, changed: true };
     });
     if (!changed) return saved;
-    this.alerts?.ticketChanged(saved);
+    if (!ownTicket) this.alerts?.ticketChanged(saved);
     this.kdsGateway.emitKotEvent('kot.updated', saved);
     this.ordersGateway?.emitKotUpdated(saved.tenantId, saved.outletId, { orderId: saved.orderId });
     return saved;

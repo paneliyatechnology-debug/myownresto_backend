@@ -1,4 +1,4 @@
-import { BadRequestException, Body, Controller, Get, Headers, Param, Post, Query } from '@nestjs/common';
+import { ParseUUIDPipe, ForbiddenException, BadRequestException, Body, Controller, Get, Headers, Param, Post, Query } from '@nestjs/common';
 import { PermissionKey } from '../auth/constants/permissions.constant';
 import {
   AuthenticatedUser,
@@ -14,6 +14,41 @@ import { RazorpayAccountService } from './razorpay-account.service';
 export class PaymentsController {
   constructor(private readonly paymentsService: PaymentsService, private readonly razorpayAccounts: RazorpayAccountService) {}
 
+  @Get('display')
+  outletDisplay(@CurrentUser() user:AuthenticatedUser) {
+    return this.paymentsService.outletDisplay(user);
+  }
+
+  @Public()
+  @Post('customer-display')
+  display(@Body('key') key:string) {
+    return this.paymentsService.customerDisplay(key);
+  }
+
+  @RequirePermissions(PermissionKey.SETTLE_BILL)
+  @Post('upi-qr/:id/done')
+  finish(@CurrentUser() user:AuthenticatedUser,@Param('id',ParseUUIDPipe) id:string,@Body('key') key:string) {
+    return this.paymentsService.finishDirect(user,id,key);
+  }
+
+  @Get('direct-upi')
+  directSettings(@CurrentUser() user: AuthenticatedUser) { return this.paymentsService.directSettings(user); }
+
+  @Post('direct-upi')
+  saveDirect(@CurrentUser() user:AuthenticatedUser,@Body() body:{vpa:string;payee:string;enabled:boolean}) {
+    return this.paymentsService.saveDirect(user,body);
+  }
+
+  @Post('direct-upi/:id/decision')
+  decideDirect(@CurrentUser() user:AuthenticatedUser,@Param('id',ParseUUIDPipe) id:string,@Body() body:{approve:boolean;utr?:string}) {
+    return this.paymentsService.decideDirect(user,id,body);
+  }
+
+  @Post('razorpay/settings/test-checkout')
+  testCheckout(@CurrentUser() user:AuthenticatedUser,@Body() body:{amountPaise:number;razorpay_payment_id?:string;razorpay_order_id?:string;razorpay_signature?:string}) {
+    return this.razorpayAccounts.testCheckout(user,body);
+  }
+
   @Get('razorpay/settings')
   razorpaySettings(@CurrentUser() user: AuthenticatedUser) { return this.razorpayAccounts.status(user); }
 
@@ -22,6 +57,16 @@ export class PaymentsController {
 
   @Post('razorpay/settings/test')
   testRazorpay(@CurrentUser() user: AuthenticatedUser) { return this.razorpayAccounts.test(user); }
+
+  @Post('razorpay/settings/test-qr')
+  previewQr(@CurrentUser() user: AuthenticatedUser, @Body('amountPaise') amount: number) {
+    return this.razorpayAccounts.previewQr(user, amount);
+  }
+
+  @Post('razorpay/settings/test-qr/status')
+  previewStatus(@CurrentUser() user:AuthenticatedUser,@Body() body:{amountPaise:number;linkId:string}) {
+    return this.razorpayAccounts.previewQr(user,body?.amountPaise,body?.linkId ?? '');
+  }
 
   @Post('razorpay/settings/enabled')
   enableRazorpay(@CurrentUser() user: AuthenticatedUser, @Body('enabled') enabled: boolean) {
@@ -33,9 +78,16 @@ export class PaymentsController {
   @Post('upi-qr')
   createUpiQr(
     @CurrentUser() user: AuthenticatedUser,
-    @Body() body: { orderId: string; amountPaise?: number },
+    @Body() body: { orderId: string; amountPaise?: number; expectedVersion?:number; customerName?:string; customerPhone?:string },
   ) {
-    return this.paymentsService.createDynamicUpiQr(user, body.orderId, body.amountPaise);
+    if (!/^[0-9a-f-]{36}$/i.test(body?.orderId ?? "")) throw new BadRequestException("Invalid bill");
+    return this.paymentsService.createDynamicUpiQr(user, body.orderId, body.amountPaise, body);
+  }
+
+  @RequirePermissions(PermissionKey.SETTLE_BILL)
+  @Get('upi-qr/:id')
+  qrState(@CurrentUser() user:AuthenticatedUser,@Param('id', ParseUUIDPipe) id:string) {
+    return this.paymentsService.qrState(user,id);
   }
 
   @RequirePermissions(PermissionKey.SETTLE_BILL)
@@ -159,6 +211,7 @@ export class PaymentsController {
     @Query('from') from?: string,
     @Query('to') to?: string,
   ) {
+    if (outletId && outletId !== user.outletId) throw new ForbiddenException('Select the outlet first');
     return this.paymentsService.getSettlementReport(
       user.tenantId,
       outletId ?? user.outletId,
@@ -171,6 +224,9 @@ export class PaymentsController {
     @CurrentUser() user: AuthenticatedUser,
     @Param('orderId') orderId: string,
   ) {
-    return this.paymentsService.listOrderPayments(user.tenantId, orderId);
+    if (!user.permissions.some(p => ['settle_bill', 'view_reports', 'refund'].includes(p))) {
+      throw new ForbiddenException('Payment access required');
+    }
+    return this.paymentsService.listOrderPayments(user.tenantId, orderId, user.outletId);
   }
 }

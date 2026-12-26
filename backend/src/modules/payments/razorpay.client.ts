@@ -1,6 +1,12 @@
+import { QrCode, QrPayment, checkQr } from './upi-qr';
 import { BadGatewayException, Logger, ServiceUnavailableException, UnauthorizedException } from '@nestjs/common';
 import * as crypto from 'crypto';
 
+export class QrProviderOutage extends ServiceUnavailableException {}
+interface TestLink {
+  id:string; amount:number; amount_paid:number; currency:string; status:string;
+  short_url:string; expire_by:number; notes?:{posSandbox?:string};
+}
 interface RazorpayOrder { id: string; amount: number; currency: string; }
 interface CheckoutOrder extends RazorpayOrder {
   receipt:string; status:string; amount_paid:number|null; amount_due:number; attempts:number;
@@ -53,6 +59,41 @@ export class RazorpayClient {
   }
   constructor(private readonly keyId?: string, private readonly keySecret?: string) {}
 
+  async createPosQr(orderId: string, amount: number) {
+    const qr = await this.request<QrCode>('/payments/qr_codes', {
+      method: 'POST',
+      body: JSON.stringify({
+        type: 'upi_qr', usage: 'single_use', fixed_amount: true, payment_amount: amount,
+        close_by: Math.floor(Date.now()/1000) + 300, notes: { orderId },
+      }),
+    });
+    return checkQr(qr, amount);
+  }
+
+  async sandboxLink(scope:string,amount:number,id?:string) {
+    if (!this.keyId?.startsWith('rzp_test_') || (id !== undefined && !/^plink_[a-zA-Z0-9]+$/.test(id)))
+      throw new UnauthorizedException('Invalid test checkout');
+    const link = id
+      ? await this.request<TestLink>('/payment_links/'+id)
+      : await this.request<TestLink>('/payment_links',{method:'POST',body:JSON.stringify({
+          amount,currency:'INR',description:'MyOwnResto sandbox only',notes:{posSandbox:scope},
+          notify:{sms:false,email:false},reminder_enable:false,expire_by:Math.floor(Date.now()/1000)+1800,
+        })});
+    if (link.notes?.posSandbox!==scope || link.amount!==amount || link.currency!=='INR' ||
+        !/^plink_[a-zA-Z0-9]+$/.test(link.id) || (id && link.id!==id) ||
+        !Number.isSafeInteger(link.expire_by) || !/^https:\/\/(?:rzp\.io|rzp\.pay|(?:[a-z0-9-]+\.)*razorpay\.com)\//i.test(link.short_url))
+      throw new BadGatewayException('Unexpected Razorpay test link');
+    return link;
+  }
+
+  async qrPayments(id: string) {
+    return this.request<{items: QrPayment[]}>(`/payments/qr_codes/${encodeURIComponent(id)}/payments`);
+  }
+
+  async qrStatus(id: string) {
+    return this.request<QrCode>(`/payments/qr_codes/${encodeURIComponent(id)}`);
+  }
+
   private credentials() {
     if (!this.keyId || !this.keySecret) throw new ServiceUnavailableException('Razorpay is not configured');
     return { keyId: this.keyId, keySecret: this.keySecret };
@@ -83,6 +124,11 @@ export class RazorpayClient {
       if(status===408 || status>=500)
         throw new OrderFailure('Razorpay is temporarily unavailable. Try Pay once again shortly.',true);
       throw new OrderFailure('Razorpay declined this checkout. Contact support if the problem continues.',false);
+    }
+    if (!response.ok && path === '/payments/qr_codes') {
+      if (response.status >= 500 || response.status === 429)
+        throw new QrProviderOutage('Razorpay QR service returned HTTP ' + response.status + '. Try again later. If this continues, ask Razorpay support to check QR access for this account.');
+      throw new BadGatewayException('Razorpay declined QR creation. Check QR Codes access for this account and mode.');
     }
     if (!response.ok) throw new BadGatewayException('Razorpay request failed');
     if (checkoutTimeout) return response.json().catch(()=>{

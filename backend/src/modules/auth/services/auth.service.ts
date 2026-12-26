@@ -1,8 +1,9 @@
+import { loginWhere, loginConflict } from '../login-id';
 import {menuPrefix,restrictedMenus} from '../constants/feature-access';
-import {PLAN_ENTITLEMENTS,blocked,moduleAccess} from '../../growth/catalog';
+import {PLAN_ENTITLEMENTS,blocked} from '../../growth/catalog';
 import {
   BadRequestException,
-  ConflictException,
+  ConflictException, HttpException,
   ForbiddenException,
   Injectable,
   NotFoundException,
@@ -79,14 +80,6 @@ export class AuthService {
     @InjectRepository(OtpCodeEntity)
     private readonly otpRepo: Repository<OtpCodeEntity>,
   ) {}
-
-  async planAccess(tenantId:string,path:string,method:string) {
-    const [sub]=await this.dataSource.query(`SELECT s.status,s.expires_at AS "expiresAt",s.is_test AS "isTest",
-      s.requires_payment,coalesce(s.entitlements,p.free_features) AS features
-      FROM saas_policy p LEFT JOIN subscriptions s ON s.tenant_id=$1`,[tenantId]);
-    if(sub.requires_payment && blocked(sub))return {status:402,features:[]};
-    return {status:moduleAccess(path,method,sub.features)?200:403,features:sub.features};
-  }
 
   async signup(dto: SignupDto): Promise<{
     tenant: TenantEntity;
@@ -173,6 +166,7 @@ export class AuthService {
           outletId: outlet.id,
           roleId: ownerRole!.id,
           name: dto.ownerName,
+          email: dto.email ?? null,
           phone: dto.ownerPhone,
           pinHash: await bcrypt.hash(dto.ownerPin, 10),
           isActive: true,
@@ -180,7 +174,7 @@ export class AuthService {
       );
 
       return { tenant, outlet, ownerUser, ownerRole: ownerRole! };
-    });
+    }).catch(loginConflict);
 
     await this.auditLogService.record({
       tenantId: result.tenant.id,
@@ -287,9 +281,8 @@ export class AuthService {
   }
 
   async phonePinLogin(dto: PhonePinLoginDto): Promise<AuthTokensResponse> {
-    const users = await this.userRepo.find({ where: { phone: dto.phone, isActive: true }, take: 2 });
-    // A phone number shared by restaurants cannot identify an account safely.
-    if (users.length !== 1) throw new UnauthorizedException('Invalid phone or PIN. Contact your administrator.');
+    const users = await this.userRepo.find({ select: ['id','tenantId','outletId'], where: loginWhere(dto.phone), take: 2 });
+    if (users.length !== 1) throw new UnauthorizedException('Invalid staff credentials or account temporarily locked');
     const user = users[0];
     return this.pinLogin({ tenantId: user.tenantId, outletId: user.outletId, userId: user.id, pin: dto.pin });
   }
@@ -346,7 +339,20 @@ export class AuthService {
     return this.issueTokens(user, role, permissions, dto.deviceId ?? null);
   }
 
-  async refreshTokens(dto: RefreshTokenDto): Promise<AuthTokensResponse> {
+  // Bind one random client attempt to exactly one successor row. Storing the
+  // successor in refresh_tokens keeps retry state transactional across restarts.
+  private rotationId(token: string, attempt?: string): string | undefined {
+    if (!attempt || !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(attempt)) return;
+    const bytes = crypto.createHmac('sha256', process.env.JWT_REFRESH_SECRET || 'change-me-refresh-secret-rasoios')
+      .update('android-refresh:').update(token).update(':').update(attempt).digest();
+    // RFC 9562 custom UUID (v8).
+    bytes[6] = (bytes[6] & 15) | 128;
+    bytes[8] = (bytes[8] & 63) | 128;
+    const id = bytes.toString('hex', 0, 16);
+    return [id.slice(0,8), id.slice(8,12), id.slice(12,16), id.slice(16,20), id.slice(20)].join('-');
+  }
+
+  async refreshTokens(dto: RefreshTokenDto, attempt?: string): Promise<AuthTokensResponse> {
     let decoded: { sub: string; tenantId: string; tokenId: string };
     try {
       decoded = await this.jwtService.verifyAsync(dto.refreshToken, {
@@ -356,12 +362,13 @@ export class AuthService {
       throw new UnauthorizedException('Invalid refresh token');
     }
 
+    const successor = this.rotationId(dto.refreshToken, attempt);
     const record = await this.refreshTokenRepo.findOne({
       where: {
         id: decoded.tokenId,
         tenantId: decoded.tenantId,
         userId: decoded.sub,
-        revokedAt: IsNull(),
+        ...(successor ? {} : { revokedAt: IsNull() }),
       },
     });
     if (!record || record.expiresAt.getTime() < Date.now()) {
@@ -389,8 +396,20 @@ export class AuthService {
     return this.dataSource.transaction(async manager => {
       const repo = manager.getRepository(RefreshTokenEntity);
       const result = await repo.update({id:record.id, revokedAt:IsNull()}, {revokedAt:new Date()});
-      if (result.affected !== 1) throw new UnauthorizedException('Refresh token already used');
-      return this.issueTokens(user, role, permissions, record.deviceId, repo, record.id);
+      if (result.affected === 1) {
+        return this.issueTokens(user, role, permissions, record.deviceId, repo, record.id, successor);
+      }
+      if (successor) {
+        const next = await repo.findOne({
+          where: {id: successor, userId: user.id, tenantId: user.tenantId, revokedAt: IsNull()},
+          lock: {mode: 'pessimistic_read'},
+        });
+        if (next && next.deviceId === record.deviceId && next.outletId === user.outletId &&
+            next.expiresAt.getTime() > Date.now() && Date.now() - next.createdAt.getTime() < 86400000) {
+          return this.issueTokens(user, role, permissions, record.deviceId, repo, undefined, successor, next);
+        }
+      }
+      throw new UnauthorizedException('Refresh token already used');
     });
   }
 
@@ -497,6 +516,13 @@ export class AuthService {
     return { id: outlet.id, deactivated: true };
   }
 
+  private async ensureDisplayRole(actor: AuthenticatedUser) {
+    if (actor.roleName !== RoleName.OWNER) throw new ForbiddenException('Only owners can assign QR displays');
+    await this.roleRepo.createQueryBuilder().insert().values({
+      tenantId: actor.tenantId, name: RoleName.QR_DISPLAY, description: 'Read-only customer QR display',
+    }).orIgnore().execute();
+  }
+
   async createStaff(
     actor: AuthenticatedUser,
     dto: CreateStaffDto,
@@ -511,6 +537,7 @@ export class AuthService {
       throw new NotFoundException('Outlet not found in your restaurant');
     }
 
+    if (dto.role === RoleName.QR_DISPLAY) await this.ensureDisplayRole(actor);
     const role = await this.roleRepo.findOne({
       where: { tenantId: actor.tenantId, name: dto.role },
     });
@@ -525,10 +552,11 @@ export class AuthService {
         roleId: role.id,
         name: dto.name,
         phone: dto.phone ?? null,
+        email: dto.email ?? null,
         pinHash: await bcrypt.hash(dto.pin, 10),
         isActive: true,
       }),
-    );
+    ).catch(loginConflict);
 
     await this.auditLogService.record({
       tenantId: actor.tenantId,
@@ -547,14 +575,14 @@ export class AuthService {
   async listStaff(tenantId: string) {
     const [users, roles] = await Promise.all([
       this.userRepo.find({
-        select: ['id', 'name', 'phone', 'isActive', 'outletId', 'roleId'],
+        select: ['id', 'name', 'phone', 'email', 'isActive', 'outletId', 'roleId'],
         where: { tenantId }, order: { createdAt: 'ASC' },
       }),
       this.roleRepo.find({ select: ['id', 'name'], where: { tenantId } }),
     ]);
     const names = new Map(roles.map((role) => [role.id, role.name]));
-    return users.map(({ id, name, phone, isActive, outletId, roleId }) => ({
-      id, name, phone, isActive, outletId, role: names.get(roleId) || null,
+    return users.map(({ id, name, phone, email, isActive, outletId, roleId }) => ({
+      id, name, phone, email, isActive, outletId, role: names.get(roleId) || null,
     }));
   }
 
@@ -564,6 +592,8 @@ export class AuthService {
     if (dto.role) {
       const currentRole = await this.roleRepo.findOne({ where: { id: user.roleId, tenantId: actor.tenantId } });
       if (!currentRole) throw new BadRequestException('Current role not found');
+      if (dto.role !== currentRole.name && [dto.role,currentRole.name].includes(RoleName.QR_DISPLAY))
+        throw new ForbiddenException('Create a separate QR display account.');
       if (dto.role !== currentRole.name && (user.id === actor.userId || currentRole.name === RoleName.OWNER || dto.role === RoleName.OWNER || (actor.roleName !== RoleName.OWNER && (currentRole.name === RoleName.MANAGER || dto.role === RoleName.MANAGER)))) {
         throw new ForbiddenException('You cannot change this staff role');
       }
@@ -579,10 +609,19 @@ export class AuthService {
       user.roleId = role.id;
     }
     if (dto.name !== undefined) user.name = dto.name;
+    if (dto.email !== undefined && dto.email !== user.email) {
+      if (actor.roleName !== RoleName.OWNER && user.id !== actor.userId) {
+        const target = await this.roleRepo.findOne({ where: { id: user.roleId, tenantId: actor.tenantId } });
+        if (!target || target.name === RoleName.OWNER || target.name === RoleName.MANAGER)
+          throw new ForbiddenException('Only the owner can change this login email');
+      }
+      if (!dto.email && !(dto.phone ?? user.phone)) throw new BadRequestException('Keep at least one login method');
+      user.email = dto.email;
+    }
     if (dto.phone !== undefined) user.phone = dto.phone;
     if (dto.isActive !== undefined) user.isActive = dto.isActive;
     if (dto.pin) user.pinHash = await bcrypt.hash(dto.pin, 10);
-    const saved = await this.userRepo.save(user);
+    const saved = await this.userRepo.save(user).catch(loginConflict);
     await this.auditLogService.record({ tenantId: actor.tenantId, outletId: saved.outletId, userId: actor.userId, action: 'staff.updated', resource: 'user', resourceId: saved.id, metadata: { name: saved.name, role: dto.role, isActive: saved.isActive, pinReset: Boolean(dto.pin) } });
     const { pinHash: _pinHash, ...safeUser } = saved;
     return safeUser;
@@ -653,7 +692,7 @@ export class AuthService {
   async getPermissionMatrix(tenantId: string) {
     const roles = await this.roleRepo.find({ where: { tenantId } });
     const permissions = await this.permissionRepo.find({ where: { tenantId } });
-    return roles.map((role) => ({
+    return roles.filter(role=>role.name!==RoleName.QR_DISPLAY).map((role) => ({
       role: role.name,
       restrictedMenus: restrictedMenus(role.name,permissions.filter(p=>p.roleId===role.id)),
       permissions: effectivePermissions(permissions.filter(p=>p.roleId===role.id)),
@@ -661,7 +700,7 @@ export class AuthService {
   }
 
   async updateRoleMenu(actor:AuthenticatedUser,dto:UpdateRoleMenuDto) {
-    if(actor.roleName!==RoleName.OWNER || dto.role===RoleName.OWNER)
+    if(actor.roleName!==RoleName.OWNER || dto.role===RoleName.OWNER || dto.role===RoleName.QR_DISPLAY)
       throw new ForbiddenException('Only the owner can configure staff menus');
     if(!actor.features?.includes(dto.feature))
       throw new ForbiddenException('This feature is not included in the current plan');
@@ -680,7 +719,7 @@ export class AuthService {
   }
 
   async updatePermission(actor: AuthenticatedUser, dto: UpdatePermissionDto) {
-    if (dto.role === RoleName.OWNER || dto.role === actor.roleName ||
+    if (dto.role === RoleName.QR_DISPLAY || dto.role === RoleName.OWNER || dto.role === actor.roleName ||
         (actor.roleName !== RoleName.OWNER && dto.role === RoleName.MANAGER) ||
         (dto.allowed && !actor.permissions.includes(dto.permission))) {
       throw new ForbiddenException('You cannot change this permission for that role');
@@ -752,19 +791,33 @@ export class AuthService {
     return { ...actor, outletId: outlet.id };
   }
 
-  async resolveSession(claims: AuthenticatedUser): Promise<AuthenticatedUser & { name: string }> {
+  async resolveSession(claims: AuthenticatedUser, lookup: 'identity' | 'plan' | 'outlet' = 'identity'): Promise<AuthenticatedUser & { name: string }> {
     // One request-scoped lookup. Do not cache staff or tenant privileges between requests.
+    const projection = lookup === 'plan' ? `,
+        (SELECT json_build_object('requiresPayment', s.requires_payment, 'status', s.status,
+            'expiresAt', s.expires_at, 'isTest', s.is_test, 'features', coalesce(s.entitlements, policy.free_features))
+          FROM saas_policy policy LEFT JOIN subscriptions s ON s.tenant_id=u.tenant_id) AS plan`
+      : lookup === 'outlet' ? `,
+        (SELECT o.outlet_type FROM outlets o WHERE o.id=u.outlet_id AND o.tenant_id=u.tenant_id) AS "outletType"`
+      : '';
     const [current] = await this.dataSource.query(`
       SELECT u.name, u.outlet_id AS "outletId", r.id AS "roleId", r.name AS "roleName",
         coalesce(json_agg(json_build_object('key',p.key,'allowed',p.allowed) ORDER BY p.key)
-          FILTER (WHERE p.id IS NOT NULL),'[]') AS grants
+          FILTER (WHERE p.id IS NOT NULL),'[]') AS grants${projection}
       FROM users u JOIN tenants t ON t.id=u.tenant_id AND t.is_active
       JOIN roles r ON r.id=u.role_id AND r.tenant_id=u.tenant_id
       LEFT JOIN permissions p ON p.tenant_id=u.tenant_id AND p.role_id=r.id
       WHERE u.id=$1 AND u.tenant_id=$2 AND u.is_active
       GROUP BY u.id,r.id`, [claims.userId,claims.tenantId]);
     if (!current) throw new UnauthorizedException('Account is inactive or unavailable');
-    const {grants,...identity} = current;
+    const {grants,plan,...identity} = current;
+    if (lookup === 'plan') {
+      if (!Array.isArray(plan?.features)) throw new ForbiddenException('Plan unavailable');
+      if (plan.requiresPayment && blocked({...plan, expiresAt: plan.expiresAt ? new Date(plan.expiresAt) : null})) {
+        throw new HttpException('Licence expired or payment required. Ask your owner to renew.', 402);
+      }
+      identity.features = plan.features;
+    }
     return {...claims,...identity,permissions:effectivePermissions(grants),restrictedMenus:restrictedMenus(current.roleName,grants)};
   }
 
@@ -775,10 +828,13 @@ export class AuthService {
     deviceId: string | null,
     tokens = this.refreshTokenRepo,
     previousSession?:string,
+    successor?: string,
+    replay?: RefreshTokenEntity,
   ): Promise<AuthTokensResponse> {
     if (await tokens.manager.getRepository(TenantEntity).findOne({where:{id:user.tenantId,isActive:false},select:{id:true}})) throw new UnauthorizedException('Business suspended');
-    const tokenId = crypto.randomUUID();
+    const tokenId = successor ?? crypto.randomUUID();
     const accessPayload = {
+      ...(role.name === RoleName.QR_DISPLAY ? {roleName:RoleName.QR_DISPLAY} : {}),
       sessionId:tokenId,
       userId: user.id,
       tenantId: user.tenantId,
@@ -791,20 +847,24 @@ export class AuthService {
       expiresIn: process.env.JWT_ACCESS_EXPIRES_IN || '15m',
     });
 
+    // Recreate the original signed refresh token without extending its lifetime.
+    const createdAt = replay?.createdAt ?? new Date();
+    const iat = Math.floor(createdAt.getTime() / 1000);
     const refreshToken = await this.jwtService.signAsync(
-      { sub: user.id, tenantId: user.tenantId, tokenId },
+      { sub: user.id, tenantId: user.tenantId, tokenId, iat },
       {
         secret: process.env.JWT_REFRESH_SECRET || 'change-me-refresh-secret-rasoios',
-        expiresIn: process.env.JWT_REFRESH_EXPIRES_IN || '30d',
+        expiresIn: replay ? Math.floor(replay.expiresAt.getTime() / 1000) - iat
+          : process.env.JWT_REFRESH_EXPIRES_IN || '30d',
       },
     );
-
-    // Persist only the finished token. The signed expiry and database expiry must agree.
-    const {exp} = this.jwtService.decode<{exp:number}>(refreshToken);
-    await tokens.insert({
-      id:tokenId, tenantId:user.tenantId, outletId:user.outletId, userId:user.id, deviceId,
-      tokenHash:await bcrypt.hash(refreshToken,10), expiresAt:new Date(exp * 1000),
-    });
+    if (!replay) {
+      const {exp} = this.jwtService.decode<{exp:number}>(refreshToken);
+      await tokens.insert({
+        id:tokenId, tenantId:user.tenantId, outletId:user.outletId, userId:user.id, deviceId, createdAt,
+        tokenHash:await bcrypt.hash(refreshToken,10), expiresAt:new Date(exp * 1000),
+      });
+    }
 
     if(previousSession) await tokens.query(
       'UPDATE staff_push SET refresh_id=$1 WHERE refresh_id=$2 AND tenant_id=$3 AND user_id=$4',

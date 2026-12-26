@@ -156,3 +156,17 @@ describe('Firebase device delivery',()=>{
     expect(push.sendNotification).not.toHaveBeenCalled();
   });
 });
+
+it('excludes the creator on every device and sends new tickets only to kitchen staff', async () => {
+  const admin = {...recipient, userId:'owner', role:'owner', features:['orders','kds'],
+    grants:[{key:'view_reports',allowed:true},{key:'update_kds',allowed:true}]};
+  const manager = {...admin,userId:'manager',role:'manager'};
+  const {alerts,event,gateway} = setup([admin,manager,recipient]);
+  event.queryRunner.isTransactionActive = false;
+  alerts.afterInsert({...event,metadata:{tableName:'orders'},entity:{...event.entity,staffUserId:'owner'}});
+  alerts.afterInsert(event);
+  await new Promise(resolve=>setImmediate(resolve));
+  expect(gateway.staffAlert.mock.calls.map(([,id,message])=>[id,message.kind])).toEqual([
+    ['manager','order'],['chef','kot'],
+  ]);
+});

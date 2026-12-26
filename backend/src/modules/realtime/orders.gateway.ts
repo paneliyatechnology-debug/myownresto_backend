@@ -31,7 +31,7 @@ export class OrdersGateway implements OnGatewayConnection {
       const user = await this.jwt.verifyAsync<AuthenticatedUser>(token, {
         secret: process.env.JWT_ACCESS_SECRET || 'change-me-access-secret-rasoios',
       });
-      if (!user.tenantId || !user.userId) {
+      if (user.roleName === 'qr_display' || !user.tenantId || !user.userId) {
         throw new Error('Invalid token claims');
       }
       client.data.user = user;

@@ -15,3 +15,11 @@ describe('Staff menu restrictions',()=>{
     expect(availableFeatures(['home'],restrictedMenus('waiter',rows))).toEqual(['home']);
   });
 });
+
+import {withLocalAssistant} from './feature-access';
+it('includes the local assistant with reports, respecting both role restrictions',()=>{
+  expect(withLocalAssistant(['reports'])).toEqual(['reports','ai']);
+  expect(withLocalAssistant(['reports'],['ai'])).toEqual(['reports']);
+  expect(withLocalAssistant(['reports'],['reports'])).toEqual([]);
+  expect(withLocalAssistant(['pos'])).toEqual(['pos']);
+});

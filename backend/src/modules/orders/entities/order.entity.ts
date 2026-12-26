@@ -14,6 +14,12 @@ export type DiscountType = 'none' | 'percent' | 'flat' | 'coupon';
 @Entity('orders')
 @Index(['tenantId', 'outletId', 'clientOrderId'], { unique: true })
 export class OrderEntity {
+  @Column({ name: 'customer_name', type: 'varchar', length: 100, nullable: true, select: false })
+  customerName?: string | null;
+
+  @Column({ name: 'customer_phone', type: 'varchar', length: 13, nullable: true, select: false })
+  customerPhone?: string | null;
+
   @Column({ name: 'payment_mode', type: 'varchar', length: 4, default: 'live' })
   paymentMode!: 'test' | 'live';
   @PrimaryGeneratedColumn('uuid')

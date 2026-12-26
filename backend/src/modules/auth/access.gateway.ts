@@ -17,7 +17,7 @@ export class AccessGateway implements OnGatewayConnection {
       const user = await this.jwt.verifyAsync<AuthenticatedUser>(token, {
         secret: process.env.JWT_ACCESS_SECRET || 'change-me-access-secret-rasoios',
       });
-      if (!user.tenantId || !user.userId) throw new Error('Invalid token');
+      if (user.roleName === 'qr_display' || !user.tenantId || !user.userId) throw new Error('Invalid token');
       await client.join(`tenant:${user.tenantId}`);
       await client.join(`staff:${user.tenantId}:${user.userId}`);
     } catch {

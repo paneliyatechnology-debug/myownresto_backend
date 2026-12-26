@@ -30,6 +30,7 @@ describe('AuthService (Module 4.1)', () => {
   let jwtService: JwtService;
 
   beforeEach(() => {
+    sessionQuery.mockClear();
     tenantRepo = mockRepo();
     outletRepo = mockRepo();
     roleRepo = mockRepo();
@@ -127,6 +128,55 @@ describe('AuthService (Module 4.1)', () => {
     }]);
     const current = await service.resolveSession({ userId: 'staff-1', tenantId: 'tenant-1', outletId: 'outlet-1', roleId: 'old', roleName: RoleName.MANAGER, permissions: [PermissionKey.MANAGE_STAFF] });
     expect(current).toMatchObject({ roleName: RoleName.WAITER, outletId: 'outlet-2', permissions: [PermissionKey.CREATE_ORDER] });
+  });
+
+  it('checks plan and permissions in one query and reads a fresh expiry on the next request', async () => {
+    const claims = { userId:'staff', tenantId:'hotel' } as any;
+    const plan = { features:['pos'], status:'active', requiresPayment:true };
+    const account = { grants:[], roleName:'waiter', plan };
+    sessionQuery.mockResolvedValueOnce([account]).mockResolvedValueOnce([
+      { ...account, plan:{ ...plan, expiresAt:'2000-01-01T00:00:00Z' } },
+    ]);
+    const active = await service.resolveSession(claims, 'plan');
+    expect(active.features).toEqual(['pos']);
+    expect(active).not.toHaveProperty('plan');
+    expect(sessionQuery).toHaveBeenCalledTimes(1);
+    await expect(service.resolveSession(claims, 'plan')).rejects.toMatchObject({ status:402 });
+    expect(sessionQuery).toHaveBeenCalledTimes(2);
+  });
+
+  it('recovers a lost rotation response only for the original attempt and active successor', async () => {
+    userRepo.findOne.mockResolvedValue({
+      id: 'user', tenantId: 'tenant', outletId: 'outlet', roleId: 'role',
+      name: 'Staff', pinHash: await bcrypt.hash('3333', 4), isActive: true,
+    });
+    roleRepo.findOne.mockResolvedValue({ id: 'role', tenantId: 'tenant', name: RoleName.CASHIER });
+    permissionRepo.find.mockResolvedValue([]);
+    const { refreshToken } = await service.pinLogin({
+      tenantId: 'tenant', outletId: 'outlet', userId: 'user', pin: '3333',
+    });
+    const parent = refreshTokenRepo.insert.mock.calls[0][0];
+    refreshTokenRepo.findOne.mockResolvedValue(parent);
+    const repo = {
+      ...refreshTokenRepo, query: jest.fn(),
+      update: jest.fn().mockResolvedValueOnce({affected: 1}).mockResolvedValue({affected: 0}),
+      findOne: jest.fn(),
+    };
+    Object.assign(service['dataSource'], {
+      transaction: (run: (manager: unknown) => unknown) => run({getRepository: () => repo}),
+    });
+    const key = '99d95570-8475-4633-b866-7dcbda67cbeb';
+    const first = await service.refreshTokens({refreshToken}, key);
+    const child = repo.insert.mock.calls[1][0];
+    repo.findOne.mockImplementation(({where}) => where.id === child.id ? child : null);
+    const retry = await service.refreshTokens({refreshToken}, key);
+    expect(retry.refreshToken).toBe(first.refreshToken);
+    expect(repo.insert).toHaveBeenCalledTimes(2);
+    expect(repo.query).toHaveBeenCalledTimes(1);
+    await expect(service.refreshTokens({refreshToken}, key.replace('99d', '88d'))).rejects.toThrow(UnauthorizedException);
+    await expect(service.refreshTokens({refreshToken})).rejects.toThrow(UnauthorizedException);
+    repo.findOne.mockResolvedValue(null);
+    await expect(service.refreshTokens({refreshToken}, key)).rejects.toThrow(UnauthorizedException);
   });
 
   it('allows staff PIN login and issues JWT access & refresh tokens', async () => {

@@ -1,3 +1,4 @@
+import { WaiterTicketController } from './waiter-ticket.controller';
 import { UsbPrinters } from './usb-printers';
 import { Module } from '@nestjs/common';
 import { TypeOrmModule } from '@nestjs/typeorm';
@@ -10,7 +11,7 @@ import { CupsTransport, PrinterService } from './printer.service';
 
 @Module({
   imports: [AuthModule, TypeOrmModule.forFeature([KotEntity])],
-  controllers: [KotController],
+  controllers: [KotController, WaiterTicketController],
   providers: [UsbPrinters, KotService, CupsTransport, PrinterService, KdsGateway],
   exports: [KotService, PrinterService, KdsGateway],
 })

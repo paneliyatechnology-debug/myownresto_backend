@@ -40,6 +40,30 @@ describe('PaymentsService (UPI QR, webhook idempotency, cash change)', () => {
     );
   });
 
+  it('keeps the display read-only and rejects malformed pairing keys', async () => {
+    const query = jest.fn().mockResolvedValue([]);
+    Object.assign(paymentRepo, { query });
+    await expect(service.customerDisplay('')).rejects.toThrow('Invalid display key');
+    expect(query).not.toHaveBeenCalled();
+    const key = 'a'.repeat(64);
+    await service.customerDisplay(key);
+    expect(query).toHaveBeenCalledWith(expect.stringContaining("p.status='pending'"),
+      [crypto.createHash('sha256').update(key).digest('hex')]);
+    await expect(service.finishDirect({roleName:'cashier', outletId:'x'} as any,'id',key)).rejects.toThrow('owner');
+    expect(paymentRepo.findOne).not.toHaveBeenCalled();
+  });
+
+  it('refuses Done from a different register even with the same owner', async () => {
+    const manager = { findOne:jest.fn().mockResolvedValueOnce({id:'ord'})
+      .mockResolvedValueOnce({status:'pending', metadata:{userId:'owner',originHash:'other'}}), save:jest.fn() };
+    paymentRepo.findOne.mockResolvedValue({orderId:'ord'});
+    const db = {transaction: (fn: any) => fn(manager)};
+    const pos = new PaymentsService(paymentRepo as any,orderRepo as any,mockRepo() as any,{} as any,db as any);
+    await expect(pos.finishDirect({roleName:'owner',userId:'owner',outletId:'x'} as any,
+      'id','b'.repeat(64))).rejects.toThrow('original register');
+    expect(manager.save).not.toHaveBeenCalled();
+  });
+
   it('rejects manual capture for gateway orders awaiting verification', async () => {
     orderRepo.findOne.mockResolvedValue({ id: 'ord-1', tenantId: 't-1', status: 'open', totalPaise: 10000, paidPaise: 0 });
     const guarded = new PaymentsService(paymentRepo as any, orderRepo as any, mockRepo() as any, { record: jest.fn() } as any, connection([{ id: 'online-1' }]) as any);

@@ -55,6 +55,24 @@ describe('OrdersService (Split, Merge, Transfer & KOT consistency)', () => {
     );
   });
 
+  it('replays a sync committed while waiting for the same table lock', async () => {
+    const order = { id: 'ord', clientOrderId: 'device-1' };
+    orderRepo.findOne.mockResolvedValue(null);
+    manager.findOne.mockResolvedValueOnce({ activeOrderId: order.id }).mockResolvedValueOnce(order);
+    jest.spyOn(service as any, 'resolveOrderMenu').mockResolvedValue([
+      { id: 'tea', basePricePaise: 1000, gstRate: 5, gstMode: 'exclusive' },
+    ]);
+    const result = await service.createOrSyncOrder(actor, {
+      orderType: 'dine_in', tableId: 'tbl', clientOrderId: order.clientOrderId,
+      items: [{ itemId: 'tea', quantity: 1 }],
+    }, 'live', true);
+    expect(result).toEqual({ order, items: [], deduplicated: true });
+    expect(manager.findOne).toHaveBeenLastCalledWith(OrderEntity, {
+      where: { tenantId: actor.tenantId, outletId: actor.outletId, clientOrderId: order.clientOrderId },
+    });
+    expect(manager.save).not.toHaveBeenCalled();
+  });
+
   it('releases only the table still linked to a fully voided KOT', async () => {
     manager.findOne.mockResolvedValue({ status: 'kot_sent', totalPaise: 0, paidPaise: 0, tableId: 'tbl', version: 2 });
     manager.query.mockResolvedValue([{ blocked: false }]);

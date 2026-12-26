@@ -1,3 +1,5 @@
+import { priceBill, applyBillDetails, BillDetails } from './bill-details';
+import { ticketReference } from '../../common/ticket-reference';
 import {checkWalkIn, tableHolds} from './table-booking';
 import {
   BadRequestException,
@@ -125,40 +127,13 @@ export class OrdersService {
     order: OrderEntity,
     actor: AuthenticatedUser,
   ): Promise<{ order: OrderEntity; items: OrderItemEntity[] }> {
-    const activeItems = await manager.find(OrderItemEntity, {
-      where: { tenantId: actor.tenantId, orderId: order.id, isVoided: false },
-      order: { createdAt: 'ASC' },
-    });
-    const totals = calculateOrderTotals(
-      activeItems.map((i) => ({
-        unitPricePaise: i.unitPricePaise,
-        itemDiscountPaise: i.itemDiscountPaise,
-        quantity: i.quantity,
-        gstRate: i.gstRate as GstRate,
-        gstMode: i.gstMode as GstMode,
-        isVoided: i.isVoided,
-      })),
-      order.discountType,
-      order.discountValue,
-      order.serviceChargeRate,
-      order.deliveryChargePaise,
+    const pending = await manager.query(
+      `SELECT 1 FROM payments WHERE tenant_id=$1 AND order_id=$2
+       AND provider IN ('direct_upi','razorpay_pos_qr') AND status='pending' LIMIT 1`,
+      [actor.tenantId, order.id],
     );
-    for (let idx = 0; idx < activeItems.length; idx++) {
-      const brk = totals.lineBreakups[idx];
-      if (brk) {
-        activeItems[idx].gstPaise = brk.gstPaise;
-        activeItems[idx].totalPaise = brk.totalPaise;
-        await manager.save(OrderItemEntity, activeItems[idx]);
-      }
-    }
-    order.subtotalPaise = totals.subtotalPaise;
-    order.discountPaise = totals.discountPaise;
-    order.serviceChargePaise = totals.serviceChargePaise;
-    order.gstPaise = totals.gstPaise;
-    order.cgstPaise = totals.cgstPaise;
-    order.sgstPaise = totals.sgstPaise;
-    order.roundOffPaise = totals.roundOffPaise;
-    order.totalPaise = totals.totalPaise;
+    if (pending.length) throw new ConflictException('QR payment pending. Resolve the payment before changing items.');
+    const activeItems = await priceBill(manager, order, actor);
     order.version = (order.version || 1) + 1;
     order.lastEditedByUserId = actor.userId;
     order.lastEditedByName = this.actorName(actor);
@@ -492,22 +467,20 @@ export class OrdersService {
     return manager ? resolve(manager) : this.dataSource.transaction(resolve);
   }
 
-  async createOrSyncOrder(actor: AuthenticatedUser, dto: CreateOrderDto, paymentMode: 'test' | 'live' = 'live') {
+  async createOrSyncOrder(actor: AuthenticatedUser, dto: CreateOrderDto, paymentMode: 'test' | 'live' = 'live', compact = false) {
     const clientOrderId = dto.clientOrderId || crypto.randomUUID();
 
-    // Idempotent upsert (device wins for orders)
-    const existing = await this.orderRepo.findOne({
-      where: {
-        tenantId: actor.tenantId,
-        outletId: actor.outletId,
-        clientOrderId,
-      },
+    const identity = { tenantId: actor.tenantId, outletId: actor.outletId, clientOrderId };
+    const replay = async (order: OrderEntity) => ({
+      order,
+      items: compact ? [] : await this.orderItemRepo.find({
+        where: { tenantId: actor.tenantId, orderId: order.id },
+      }),
+      deduplicated: true,
     });
-    if (existing) {
-      const items = await this.orderItemRepo.find({
-        where: { tenantId: actor.tenantId, orderId: existing.id },
-      });
-      return { order: existing, items, deduplicated: true };
+    if (dto.clientOrderId) {
+      const existing = await this.orderRepo.findOne({ where: identity });
+      if (existing) return replay(existing);
     }
 
     if (dto.orderType === 'dine_in' && !dto.tableId) {
@@ -555,12 +528,17 @@ export class OrdersService {
           lock: { mode: 'pessimistic_write' },
         });
         if (!table) throw new NotFoundException('Table not found for this outlet');
+        // A concurrent retry may have waited for the first request's table lock.
+        if (dto.clientOrderId && table.activeOrderId) {
+          const existing = await manager.findOne(OrderEntity, { where: identity });
+          if (existing) return { existing };
+        }
         seatedGuests = await checkWalkIn(manager,table,true);
         if (table.status !== 'free' || table.activeOrderId || table.mergedIntoTableId) {
           throw new BadRequestException('Table is already occupied; open its existing order');
         }
       }
-      const orderNumber = `ORD-${Date.now().toString().slice(-6)}`;
+      const orderNumber = ticketReference('ORD');
       const order = await manager.save(
         manager.create(OrderEntity, {
           tenantId: actor.tenantId,
@@ -582,6 +560,8 @@ export class OrdersService {
           discountType: dto.discountType ?? 'none',
           discountValue: dto.discountValue ?? 0,
           discountPaise: totals.discountPaise,
+          customerName: dto.customerName?.trim() || null,
+          customerPhone: dto.customerPhone || null,
           serviceChargeRate: dto.serviceChargeRate ?? 0,
           serviceChargePaise: totals.serviceChargePaise,
           deliveryChargePaise: dto.deliveryChargePaise ?? 0,
@@ -637,7 +617,15 @@ export class OrdersService {
       });
 
       return { order, items: orderItems };
+    }).catch(async (error) => {
+      // For orders without a table, the unique client ID arbitrates concurrent inserts.
+      if (dto.clientOrderId && error?.code === '23505') {
+        const existing = await this.orderRepo.findOne({ where: identity });
+        if (existing) return { existing };
+      }
+      throw error;
     });
+    if ('existing' in saved && saved.existing) return replay(saved.existing);
 
     await this.auditLogService.record({
       tenantId: actor.tenantId,
@@ -697,7 +685,7 @@ export class OrdersService {
       let created = false;
       if (!order) {
         created = true;
-        const orderNumber = `ORD-${Date.now().toString().slice(-6)}`;
+        const orderNumber = ticketReference('ORD');
         order = await manager.save(
           manager.create(OrderEntity, {
             tenantId: actor.tenantId,
@@ -1067,6 +1055,8 @@ export class OrdersService {
       this.checkAdjustments(actor, dto);
       if (dto.discountType !== undefined) order.discountType = dto.discountType;
       if (dto.discountValue !== undefined) order.discountValue = dto.discountValue;
+      if (dto.customerName !== undefined) order.customerName = dto.customerName?.trim() || null;
+      if (dto.customerPhone !== undefined) order.customerPhone = dto.customerPhone || null;
       if (dto.serviceChargeRate !== undefined) order.serviceChargeRate = dto.serviceChargeRate;
       if (dto.deliveryChargePaise !== undefined) order.deliveryChargePaise = dto.deliveryChargePaise;
       const [existingItems, menuItems] = await Promise.all([
@@ -1284,7 +1274,7 @@ export class OrdersService {
     });
   }
 
-  async sendKot(actor: AuthenticatedUser, orderId: string, printRequested = false) {
+  async sendKot(actor: AuthenticatedUser, orderId: string, printRequested = false, guest?: BillDetails) {
     const result = await this.dataSource.transaction(async (manager) => {
       const order = await manager.findOne(OrderEntity, {
         where: { id: orderId, tenantId: actor.tenantId, outletId: actor.outletId },
@@ -1292,6 +1282,10 @@ export class OrdersService {
       });
       if (!order) throw new NotFoundException('Order not found');
       assertOrderTransition(order.status, 'kot_sent');
+      if (guest?.customerName || guest?.customerPhone) {
+        await applyBillDetails(manager, order, actor, { customerName: guest.customerName, customerPhone: guest.customerPhone });
+        await manager.save(OrderEntity, order);
+      }
 
       const items = await manager.find(OrderItemEntity, {
         where: { tenantId: actor.tenantId, orderId: order.id },
@@ -1784,7 +1778,7 @@ export class OrdersService {
             tenantId: actor.tenantId,
             outletId: actor.outletId,
             clientOrderId: crypto.randomUUID(),
-            orderNumber: `ORD-${Date.now().toString().slice(-6)}`,
+            orderNumber: ticketReference('ORD'),
             orderType: 'dine_in',
             tableId: targetTable.id,
             status: 'open',
@@ -1896,7 +1890,7 @@ export class OrdersService {
       ] : options?.history ? [
         'id', 'orderNumber', 'orderType', 'status', 'paymentMode', 'subtotalPaise', 'discountPaise',
         'serviceChargePaise', 'gstPaise', 'cgstPaise', 'sgstPaise', 'roundOffPaise',
-        'totalPaise', 'paidPaise', 'createdAt', 'reprintCount',
+        'totalPaise', 'paidPaise', 'createdAt', 'reprintCount', 'customerName', 'customerPhone',
       ] : [...billFields, 'reprintCount'],
       order: { createdAt: 'DESC', id: 'DESC' },
       take, skip: options?.offset,
